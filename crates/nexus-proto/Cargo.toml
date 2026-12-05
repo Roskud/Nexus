@@ -1,10 +1,10 @@
 [package]
 name = "nexus-proto"
+description = "Протокол signaling (protobuf, prost): сообщения клиент-сервер, версии, коды ошибок"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
-publish.workspace = true
+publish = false
 
-[lints]
-workspace = true
+[dependencies]
+nexus-common = { path = "../nexus-common" }

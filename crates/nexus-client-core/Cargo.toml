@@ -1,10 +1,17 @@
 [package]
 name = "nexus-client-core"
+description = "Ядро клиента без UI: сессия, состояние, MLS-клиент, медиасессия, локальная БД, синхронизация"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
-publish.workspace = true
+publish = false
 
-[lints]
-workspace = true
+[dependencies]
+nexus-common = { path = "../nexus-common" }
+nexus-proto = { path = "../nexus-proto" }
+nexus-rtp = { path = "../nexus-rtp" }
+nexus-crypto = { path = "../nexus-crypto" }
+nexus-audio = { path = "../nexus-audio" }
+nexus-video = { path = "../nexus-video" }
+nexus-platform-win = { path = "../nexus-platform-win" }
+nexus-update = { path = "../nexus-update" }

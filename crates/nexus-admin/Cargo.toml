@@ -1,10 +1,10 @@
 [package]
 name = "nexus-admin"
+description = "CLI администрирования через unix-сокет (запускается по SSH)"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
-publish.workspace = true
+publish = false
 
-[lints]
-workspace = true
+[dependencies]
+nexus-common = { path = "../nexus-common" }

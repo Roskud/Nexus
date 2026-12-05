@@ -1,0 +1,10 @@
+[package]
+name = "nexus-rtp"
+description = "Общие для клиента и SFU определения RTP: header extensions (audio level, keyframe, слой), simulcast"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+nexus-common = { path = "../nexus-common" }

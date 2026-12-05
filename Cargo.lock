@@ -3,49 +3,111 @@
 version = 4
 
 [[package]]
-name = "loadgen"
-version = "0.0.0"
-
-[[package]]
 name = "nexus-admin"
-version = "0.0.0"
+version = "0.1.0"
+dependencies = [
+ "nexus-common",
+]
 
 [[package]]
 name = "nexus-audio"
-version = "0.0.0"
+version = "0.1.0"
+dependencies = [
+ "nexus-common",
+ "nexus-rtp",
+]
 
 [[package]]
 name = "nexus-client"
-version = "0.0.0"
+version = "0.1.0"
+dependencies = [
+ "nexus-client-core",
+]
 
 [[package]]
 name = "nexus-client-core"
-version = "0.0.0"
+version = "0.1.0"
+dependencies = [
+ "nexus-audio",
+ "nexus-common",
+ "nexus-crypto",
+ "nexus-platform-win",
+ "nexus-proto",
+ "nexus-rtp",
+ "nexus-update",
+ "nexus-video",
+]
+
+[[package]]
+name = "nexus-common"
+version = "0.1.0"
 
 [[package]]
 name = "nexus-crypto"
-version = "0.0.0"
+version = "0.1.0"
+dependencies = [
+ "nexus-common",
+]
 
 [[package]]
-name = "nexus-media"
-version = "0.0.0"
+name = "nexus-loadgen"
+version = "0.1.0"
+dependencies = [
+ "nexus-common",
+ "nexus-proto",
+ "nexus-rtp",
+]
+
+[[package]]
+name = "nexus-platform-win"
+version = "0.1.0"
+dependencies = [
+ "nexus-common",
+]
 
 [[package]]
 name = "nexus-proto"
-version = "0.0.0"
+version = "0.1.0"
+dependencies = [
+ "nexus-common",
+]
+
+[[package]]
+name = "nexus-rtp"
+version = "0.1.0"
+dependencies = [
+ "nexus-common",
+]
 
 [[package]]
 name = "nexus-server"
-version = "0.0.0"
+version = "0.1.0"
+dependencies = [
+ "nexus-common",
+ "nexus-proto",
+ "nexus-rtp",
+ "nexus-sfu",
+]
 
 [[package]]
 name = "nexus-sfu"
-version = "0.0.0"
+version = "0.1.0"
+dependencies = [
+ "nexus-common",
+ "nexus-rtp",
+]
 
 [[package]]
 name = "nexus-update"
-version = "0.0.0"
+version = "0.1.0"
+dependencies = [
+ "nexus-common",
+]
 
 [[package]]
 name = "nexus-video"
-version = "0.0.0"
+version = "0.1.0"
+dependencies = [
+ "nexus-common",
+ "nexus-rtp",
+]

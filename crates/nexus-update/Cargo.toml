@@ -1,10 +1,10 @@
 [package]
 name = "nexus-update"
+description = "Обновления: манифест, проверка Ed25519 и sha256, запрет отката"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
-publish.workspace = true
+publish = false
 
-[lints]
-workspace = true
+[dependencies]
+nexus-common = { path = "../nexus-common" }

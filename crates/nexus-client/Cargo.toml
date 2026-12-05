@@ -1,10 +1,10 @@
 [package]
 name = "nexus-client"
+description = "Клиент NEXUS для Windows (Slint UI)"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
-publish.workspace = true
+publish = false
 
-[lints]
-workspace = true
+[dependencies]
+nexus-client-core = { path = "../nexus-client-core" }

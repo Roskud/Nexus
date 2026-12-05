@@ -1,6 +1,7 @@
-//! nexus-admin — CLI администратора; работает только через unix-сокет на сервере (доступ по SSH).
+//! CLI администрирования через unix-сокет (запускается по SSH)
 //!
-//! Каркас этапа 1: функциональность ещё не реализована.
+//! Этап 1: только каркас. Функциональность не реализована.
+//! См. docs/architecture/07-project-structure.md.
 
 fn main() {
     eprintln!("nexus-admin: not implemented yet (stage 1 skeleton)");

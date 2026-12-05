@@ -2,3 +2,9 @@
 *.db
 *.db-wal
 *.db-shm
+# секреты никогда не коммитятся
+*.key
+*.pem
+*.age
+/secrets/
+.env

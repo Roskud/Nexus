@@ -1,3 +1,4 @@
-//! Аудиотракт клиента: WASAPI, WebRTC APM (AEC/NS/AGC/VAD), Opus, адаптивный jitter buffer, микшер.
+//! Аудиотракт: WASAPI, WebRTC APM, VAD/PTT, Opus, jitter buffer, микшер
 //!
-//! Каркас этапа 1: функциональность ещё не реализована.
+//! Этап 1: только каркас. Функциональность не реализована.
+//! См. docs/architecture/07-project-structure.md.

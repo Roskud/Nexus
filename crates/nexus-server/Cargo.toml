@@ -1,10 +1,13 @@
 [package]
 name = "nexus-server"
+description = "Сервер NEXUS: gateway, auth, Delivery Service, комнаты, social, blobs, модерация, БД, jobs, метрики"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
-publish.workspace = true
+publish = false
 
-[lints]
-workspace = true
+[dependencies]
+nexus-common = { path = "../nexus-common" }
+nexus-proto = { path = "../nexus-proto" }
+nexus-rtp = { path = "../nexus-rtp" }
+nexus-sfu = { path = "../nexus-sfu" }

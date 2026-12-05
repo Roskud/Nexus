@@ -1,0 +1,12 @@
+[package]
+name = "nexus-loadgen"
+description = "Нагрузочный генератор: N синтетических клиентов (signaling + RTP) для стенда"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+nexus-common = { path = "../../crates/nexus-common" }
+nexus-proto = { path = "../../crates/nexus-proto" }
+nexus-rtp = { path = "../../crates/nexus-rtp" }

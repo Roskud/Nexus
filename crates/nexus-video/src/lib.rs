@@ -1,3 +1,4 @@
-//! Видео клиента: Windows Graphics Capture, Media Foundation H.264 кодирование/декодирование, веб-камера.
+//! Видео: WGC, камера, Media Foundation H.264/AV1, simulcast, контроллер качества
 //!
-//! Каркас этапа 1: функциональность ещё не реализована.
+//! Этап 1: только каркас. Функциональность не реализована.
+//! См. docs/architecture/07-project-structure.md.

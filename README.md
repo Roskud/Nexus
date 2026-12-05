@@ -1,16 +1,26 @@
 # NEXUS
 
-Лёгкая собственная голосовая программа для небольшой игровой компании: дерево каналов, голос (Opus, WebRTC/UDP, SFU), чат канала, личные сообщения, демонстрация экрана и камера. Rust, клиент на Slint для Windows, сервер на Debian 12.
+Закрытое приложение голосовой связи и общения для небольшой игровой компании.
+Голос (Opus, WebRTC/UDP, SFU), чаты голосовых комнат, друзья и личные сообщения, демонстрация экрана и веб-камера, сквозное шифрование (MLS + SFrame).
+Клиент: Rust + Slint, Windows 10/11. Сервер: Rust, Debian 12 (Москва, 1 vCPU / ~955 МБ RAM, рядом с TeamSpeak).
 
-**Статус: этап 1 — архитектура.** Код в `crates/` — только каркас workspace, функциональность не реализована.
+**Статус: этап 1 — архитектура (предложение на согласование).**
+Код в `crates/` — только каркас workspace с границами модулей. Ни одна функция продукта ещё не реализована и не протестирована.
 
-## Документы
-- [Архитектура](docs/architecture/00-architecture.md)
-- [Противоречия в требованиях и открытые вопросы](docs/architecture/01-requirements-issues.md)
-- [Сравнение библиотек](docs/architecture/02-libraries.md)
-- [Оценка нагрузки и бюджеты ресурсов](docs/architecture/03-capacity.md)
-- [Безопасность, E2EE, модель угроз](docs/architecture/04-security.md)
-- [Риски](docs/architecture/05-risks.md)
-- [Журнал решений](docs/architecture/06-decisions.md)
-- [Облегчённая редакция: что остаётся и что убрано](docs/architecture/07-scope-lite.md)
-- [Дорожная карта](docs/ROADMAP.md)
+## Документы этапа 1
+| # | Документ | Содержание |
+|---|---|---|
+| 00 | [Архитектура](docs/architecture/00-architecture.md) | Общая схема, сервер, клиент, протоколы, хранение данных |
+| 01 | [Анализ требований](docs/architecture/01-requirements-analysis.md) | Противоречия, неоднозначности, принятые трактовки, вопросы владельцу |
+| 02 | [Сравнение библиотек](docs/architecture/02-libraries.md) | SFU (mediasoup / webrtc-rs / str0m), MLS, SFrame, аудио, видео, UI, план сравнительного теста |
+| 03 | [E2EE, аккаунты, устройства, восстановление](docs/architecture/03-e2ee-identity.md) | Ключи, MLS-группы, SFrame, Device Lock, мнемофраза |
+| 04 | [Оценка нагрузки](docs/architecture/04-capacity.md) | Трафик, pps, CPU, RAM, диск, бюджеты клиента |
+| 05 | [Безопасность и модель угроз](docs/architecture/05-threat-model.md) | Нарушители, защиты, честные ограничения |
+| 06 | [Риски](docs/architecture/06-risks.md) | Технические риски и меры |
+| 07 | [Структура проекта](docs/architecture/07-project-structure.md) | Workspace, crates, зависимости, установка на сервер, CI |
+| — | [Дорожная карта](docs/ROADMAP.md) | Этапы и критерии готовности |
+
+## Сборка каркаса
+```bash
+cargo check --workspace
+```

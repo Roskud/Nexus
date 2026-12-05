@@ -1,0 +1,9 @@
+[package]
+name = "nexus-common"
+description = "Общие типы: идентификаторы, ошибки, лимиты, время"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]

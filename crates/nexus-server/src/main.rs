@@ -1,6 +1,7 @@
-//! nexus-server — единый серверный процесс NEXUS (gateway, auth, комнаты, MLS Delivery Service, SFU, БД, метрики).
+//! Сервер NEXUS: gateway, auth, Delivery Service, комнаты, social, blobs, модерация, БД, jobs, метрики
 //!
-//! Каркас этапа 1: функциональность ещё не реализована.
+//! Этап 1: только каркас. Функциональность не реализована.
+//! См. docs/architecture/07-project-structure.md.
 
 fn main() {
     eprintln!("nexus-server: not implemented yet (stage 1 skeleton)");

@@ -1,6 +1,7 @@
-//! nexus-client — Windows-клиент NEXUS (Slint UI).
+//! Клиент NEXUS для Windows (Slint UI)
 //!
-//! Каркас этапа 1: функциональность ещё не реализована.
+//! Этап 1: только каркас. Функциональность не реализована.
+//! См. docs/architecture/07-project-structure.md.
 
 fn main() {
     eprintln!("nexus-client: not implemented yet (stage 1 skeleton)");

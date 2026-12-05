@@ -1,0 +1,10 @@
+[package]
+name = "nexus-platform-win"
+description = "Windows: DPAPI, TPM (NCrypt), Raw Input для PTT, toast-уведомления, автозапуск"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+nexus-common = { path = "../nexus-common" }

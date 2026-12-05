@@ -1,0 +1,49 @@
+# /etc/nexus/server.toml — пример. Этап 1: набор ключей предварительный.
+
+[network]
+signaling_listen = "0.0.0.0:7443"   # TLS 1.3, WebSocket + HTTPS для вложений
+media_listen     = "0.0.0.0:7444"   # UDP (WebRTC) и ICE-TCP
+public_ip        = "203.0.113.10"   # внешний IP для ICE-кандидатов
+
+[tls]
+key  = "/etc/nexus/tls/server.key"
+cert = "/etc/nexus/tls/server.crt"
+
+[database]
+path           = "/var/lib/nexus/nexus.db"
+ephemeral_path = "/var/lib/nexus/rooms_ephemeral.db"   # чаты комнат, 24 ч, без бэкапа
+
+[media]
+video_egress_cap_mbps = 40
+max_concurrent_streams = 6
+voice_top_n = 6
+
+[storage]
+blobs_dir = "/var/lib/nexus/blobs"
+blobs_max_gb = 4
+user_quota_mb = 500
+max_file_mb = 50
+
+[retention]
+room_chat_hours = 24
+temp_room_inactive_days = 4
+ip_log_days = 90
+audit_days = 365
+
+[mail]
+smtp_host = "smtp.example.ru"
+smtp_port = 465
+from = "NEXUS <no-reply@example.ru>"
+password_file = "/etc/nexus/secrets/smtp.password"
+
+[backup]
+interval_minutes = 60
+keep = 3
+age_recipient = "age1..."            # только публичный ключ; приватный — офлайн у владельца
+target = "TBD"                        # вопрос В-5
+
+[auth]
+argon2_m_kib = 19456
+argon2_t = 2
+argon2_p = 1
+argon2_concurrency = 2
