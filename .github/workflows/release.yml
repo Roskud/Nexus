@@ -2,7 +2,7 @@ name: Release assets
 # Релиз создаётся вручную в интерфейсе GitHub; workflow прикладывает к нему архив документации.
 on:
   release:
-    types: [published]
+    types: [published, edited]
   workflow_dispatch:
     inputs:
       tag:
