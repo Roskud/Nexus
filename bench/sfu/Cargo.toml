@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["common", "loadgen", "sfu-str0m"]
+members = ["common", "loadgen", "sfu-str0m", "sfu-webrtcrs"]
 
 [workspace.package]
 version = "0.1.0"
