@@ -75,4 +75,9 @@ jobs:
           case "$GITHUB_REF_NAME" in *-*) flags="--prerelease";; esac
           notes="docs/releases/${GITHUB_REF_NAME}.md"
           if [ -f "$notes" ]; then flags="$flags --notes-file $notes"; else flags="$flags --generate-notes"; fi
-          gh release create "$GITHUB_REF_NAME" dist/* --title "NEXUS $GITHUB_REF_NAME" $flags
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            # Релиз уже создан вручную в интерфейсе GitHub — только добавляем файлы.
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --title "NEXUS $GITHUB_REF_NAME" $flags
+          fi
