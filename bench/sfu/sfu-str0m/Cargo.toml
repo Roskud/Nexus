@@ -1,0 +1,10 @@
+[package]
+name = "sfu-str0m"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+common = { path = "../common" }
+str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
+serde_json = "1"
