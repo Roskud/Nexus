@@ -28,7 +28,7 @@ max_file_mb = 50
 room_chat_hours = 24
 temp_room_inactive_days = 4
 ip_log_days = 90
-audit_days = 365
+audit_days = 90
 
 [telegram]
 bot_username = "NexusBot"            # создаётся владельцем в @BotFather
