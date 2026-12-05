@@ -19,7 +19,7 @@ use str0m::change::SdpAnswer;
 use str0m::crypto::from_feature_flags;
 use str0m::media::{Direction, MediaKind, Mid, Pt};
 use str0m::net::{Protocol, Receive};
-use str0m::rtp::{RtpWrite, SeqNo};
+use str0m::rtp::{Extension, RtpWrite, SeqNo};
 use str0m::{Candidate, Event, Input, Output, Rtc};
 
 static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -117,6 +117,9 @@ fn parse_args() -> Cfg {
 
 fn main() {
     EPOCH.set(Instant::now()).unwrap();
+    if std::env::var("RUST_LOG").is_ok() {
+        tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_writer(std::io::stderr).init();
+    }
     from_feature_flags().install_process_default();
     let cfg = parse_args();
     let totals = Arc::new(Mutex::new(Totals::default()));
@@ -236,7 +239,16 @@ fn client(
     let socket = UdpSocket::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let local = socket.local_addr().unwrap();
 
-    let mut rtc = Rtc::builder().set_rtp_mode(true).build(Instant::now());
+    // RTP extension ids chosen to match mediasoup's fixed ids (mediasoup does not adopt ids from the offer);
+    // str0m and webrtc-rs answer with the offered ids, so this keeps all three SFUs comparable.
+    let mut rtc = Rtc::builder()
+        .set_rtp_mode(true)
+        .clear_extension_map()
+        .set_extension(1, Extension::RtpMid)
+        .set_extension(4, Extension::AbsoluteSendTime)
+        .set_extension(5, Extension::TransportSequenceNumber)
+        .set_extension(6, Extension::AudioLevel)
+        .build(Instant::now());
     rtc.add_local_candidate(Candidate::host(local, "udp").unwrap()).unwrap();
 
     let mut api = rtc.sdp_api();

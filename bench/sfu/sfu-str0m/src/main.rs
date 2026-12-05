@@ -60,6 +60,10 @@ fn signaling(addr: SocketAddr, media_addr: SocketAddr, tx: SyncSender<(u32, u32,
         let answer = rtc.sdp_api().accept_offer(offer).expect("accept offer");
 
         tx.send((join.room, join.client, rtc)).unwrap();
+        // Wake the media loop so it picks up the new client before the first STUN arrives.
+        if let Ok(w) = UdpSocket::bind("127.0.0.1:0") {
+            let _ = w.send_to(&[0u8], media_addr);
+        }
         let _ = write_json(&mut stream, &Answer { sdp: answer.to_sdp_string() });
     }
 }

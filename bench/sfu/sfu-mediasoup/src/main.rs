@@ -234,6 +234,25 @@ async fn main() {
         .await
         .expect("webrtc server");
     let state = Arc::new(Mutex::new(State { worker, server, rooms: HashMap::new() }));
+    if std::env::var("MS_DEBUG").is_ok() {
+        let st = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                let st = st.lock().await;
+                for room in st.rooms.values() {
+                    for p in &room.peers {
+                        let ps = p.producer.get_stats().await.map(|v| format!("{v:?}")).unwrap_or_default();
+                        eprintln!("peer {} producer: {}", p.id, &ps[..ps.len().min(2000)]);
+                        for c in &p._consumers {
+                            let cs = c.get_stats().await.map(|v| format!("{v:?}")).unwrap_or_default();
+                            eprintln!("  consumer: {}", &cs[..cs.len().min(2000)]);
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     let listener = TcpListener::bind(&signal).await.unwrap();
     eprintln!("sfu-mediasoup: signal {signal}, media {media}");
