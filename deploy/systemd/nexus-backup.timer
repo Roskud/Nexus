@@ -1,0 +1,10 @@
+[Unit]
+Description=Run NEXUS backup every hour
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=300
+Persistent=true
+
+[Install]
+WantedBy=timers.target

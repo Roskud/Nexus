@@ -1,1 +1,14 @@
-# Nexus
+# NEXUS
+
+Закрытое голосовое и коммуникационное приложение: Rust, Slint (Windows-клиент), SFU на WebRTC/UDP, Opus, E2EE (MLS + SFrame), сервер на Debian 12.
+
+**Статус: этап 1 — архитектура.** Код в `crates/` — только каркас workspace, функциональность не реализована.
+
+## Документы
+- [Архитектура](docs/architecture/00-architecture.md)
+- [Противоречия в требованиях и открытые вопросы](docs/architecture/01-requirements-issues.md)
+- [Сравнение библиотек](docs/architecture/02-libraries.md)
+- [Оценка нагрузки и бюджеты ресурсов](docs/architecture/03-capacity.md)
+- [Безопасность, E2EE, модель угроз](docs/architecture/04-security.md)
+- [Риски](docs/architecture/05-risks.md)
+- [Дорожная карта](docs/ROADMAP.md)
