@@ -17,6 +17,9 @@ ephemeral_path = "/var/lib/nexus/rooms_ephemeral.db"   # чаты комнат, 
 video_egress_cap_mbps = 40
 max_concurrent_streams = 6
 voice_top_n = 6
+p2p_enabled = true                   # гибрид трансляций (docs/architecture/08-decisions.md §4)
+p2p_max_viewers = 4
+p2p_connect_timeout_s = 5
 
 [storage]
 blobs_dir = "/var/lib/nexus/blobs"
