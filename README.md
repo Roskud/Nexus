@@ -1,6 +1,6 @@
 # NEXUS
 
-Закрытое голосовое и коммуникационное приложение: Rust, Slint (Windows-клиент), SFU на WebRTC/UDP, Opus, E2EE (MLS + SFrame), сервер на Debian 12.
+Лёгкая собственная голосовая программа для небольшой игровой компании: дерево каналов, голос (Opus, WebRTC/UDP, SFU), чат канала, личные сообщения, демонстрация экрана и камера. Rust, клиент на Slint для Windows, сервер на Debian 12.
 
 **Статус: этап 1 — архитектура.** Код в `crates/` — только каркас workspace, функциональность не реализована.
 
@@ -12,5 +12,5 @@
 - [Безопасность, E2EE, модель угроз](docs/architecture/04-security.md)
 - [Риски](docs/architecture/05-risks.md)
 - [Журнал решений](docs/architecture/06-decisions.md)
-- [Настройка почты (SMTP)](docs/ops/email.md)
+- [Облегчённая редакция: что остаётся и что убрано](docs/architecture/07-scope-lite.md)
 - [Дорожная карта](docs/ROADMAP.md)
