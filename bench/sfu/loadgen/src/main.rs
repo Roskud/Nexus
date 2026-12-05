@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{Answer, Join, make_payload, parse_payload, read_json, write_json};
+use common::{Answer, Join, PAYLOAD_LEN, make_payload_len, parse_payload, read_json, write_json};
 use str0m::change::SdpAnswer;
 use str0m::crypto::from_feature_flags;
 use str0m::media::{Direction, MediaKind, Mid, Pt};
@@ -28,6 +28,19 @@ static END_NS: AtomicU64 = AtomicU64::new(u64::MAX);
 static STOP: AtomicBool = AtomicBool::new(false);
 static CONNECTED: AtomicUsize = AtomicUsize::new(0);
 static FAILED: AtomicUsize = AtomicUsize::new(0);
+/// Emulated packet loss in 1/10000 (applied to both outgoing and incoming UDP), since tc/netem is unavailable.
+static LOSS_BP: AtomicU64 = AtomicU64::new(0);
+
+fn drop_packet(rng: &mut u64) -> bool {
+    let bp = LOSS_BP.load(Ordering::Relaxed);
+    if bp == 0 {
+        return false;
+    }
+    *rng ^= *rng << 13;
+    *rng ^= *rng >> 7;
+    *rng ^= *rng << 17;
+    (*rng % 10_000) < bp
+}
 
 fn now_ns() -> u64 {
     EPOCH.get().unwrap().elapsed().as_nanos() as u64
@@ -55,6 +68,8 @@ struct Cfg {
     pid: Option<u32>,
     label: String,
     stagger_ms: u64,
+    /// "room:count:pps:bytes" — first `count` talkers of `room` send a heavy (video-like) stream.
+    big: Option<(u32, u32, u32, usize)>,
 }
 
 fn parse_args() -> Cfg {
@@ -68,6 +83,7 @@ fn parse_args() -> Cfg {
         pid: None,
         label: "run".into(),
         stagger_ms: 20,
+        big: None,
     };
     let a: Vec<String> = std::env::args().collect();
     let list = |s: &str| s.split(',').map(|x| x.parse().unwrap()).collect::<Vec<u32>>();
@@ -84,6 +100,11 @@ fn parse_args() -> Cfg {
             "--pid" => c.pid = Some(v.parse().unwrap()),
             "--label" => c.label = v.clone(),
             "--stagger-ms" => c.stagger_ms = v.parse().unwrap(),
+            "--loss" => LOSS_BP.store((v.parse::<f64>().unwrap() * 100.0) as u64, Ordering::Relaxed),
+            "--big" => {
+                let f: Vec<&str> = v.split(':').collect();
+                c.big = Some((f[0].parse().unwrap(), f[1].parse().unwrap(), f[2].parse().unwrap(), f[3].parse().unwrap()));
+            }
             other => panic!("unknown arg {other}"),
         }
         i += 2;
@@ -109,8 +130,12 @@ fn main() {
             let (signal, slots, totals) = (cfg.signal, cfg.slots, totals.clone());
             let room = r as u32 + 1;
             let cid = id;
+            let stream = match cfg.big {
+                Some((br, count, pps, bytes)) if br == room && k < count => (Duration::from_micros(1_000_000 / pps as u64), bytes),
+                _ => (Duration::from_millis(20), PAYLOAD_LEN),
+            };
             handles.push(thread::spawn(move || {
-                if let Err(e) = client(signal, room, cid, talker, slots, totals) {
+                if let Err(e) = client(signal, room, cid, talker, slots, stream, totals) {
                     eprintln!("client {cid}: {e}");
                     FAILED.fetch_add(1, Ordering::Relaxed);
                 }
@@ -167,6 +192,8 @@ fn main() {
     };
     let rss_avg = if rss.is_empty() { 0 } else { rss.iter().sum::<u64>() / rss.len() as u64 };
     let rss_max = rss.iter().copied().max().unwrap_or(0);
+    let rss_first = rss.first().copied().unwrap_or(0);
+    let rss_last = rss.last().copied().unwrap_or(0);
     let hwm = cfg.pid.and_then(|p| proc_status_kb(p, "VmHWM:")).unwrap_or(0);
     let loss = if expected == 0 { 0.0 } else { 1.0 - t.received_in_window as f64 / expected as f64 };
     let pps_out = expected as f64 / wall;
@@ -175,7 +202,7 @@ fn main() {
     let cmax = cm.last().copied().unwrap_or(0);
 
     println!(
-        "{{\"label\":\"{}\",\"clients\":{},\"failed\":{},\"expected\":{},\"received\":{},\"loss_pct\":{:.3},\"pps_out\":{:.0},\"lat_p50_us\":{},\"lat_p99_us\":{},\"lat_max_us\":{},\"cpu_pct\":{:.1},\"rss_avg_kb\":{},\"rss_max_kb\":{},\"rss_hwm_kb\":{},\"connect_max_ms\":{}}}",
+        "{{\"label\":\"{}\",\"clients\":{},\"failed\":{},\"expected\":{},\"received\":{},\"loss_pct\":{:.3},\"pps_out\":{:.0},\"lat_p50_us\":{},\"lat_p99_us\":{},\"lat_max_us\":{},\"cpu_pct\":{:.1},\"rss_avg_kb\":{},\"rss_max_kb\":{},\"rss_hwm_kb\":{},\"rss_first_kb\":{},\"rss_last_kb\":{},\"connect_max_ms\":{}}}",
         cfg.label,
         total_clients,
         FAILED.load(Ordering::Relaxed),
@@ -190,11 +217,21 @@ fn main() {
         rss_avg,
         rss_max,
         hwm,
+        rss_first,
+        rss_last,
         cmax
     );
 }
 
-fn client(signal: SocketAddr, room: u32, id: u32, talker: bool, slots: usize, totals: Arc<Mutex<Totals>>) -> Result<(), String> {
+fn client(
+    signal: SocketAddr,
+    room: u32,
+    id: u32,
+    talker: bool,
+    slots: usize,
+    (interval, len): (Duration, usize),
+    totals: Arc<Mutex<Totals>>,
+) -> Result<(), String> {
     let t_join = Instant::now();
     let socket = UdpSocket::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let local = socket.local_addr().unwrap();
@@ -226,13 +263,16 @@ fn client(signal: SocketAddr, room: u32, id: u32, talker: bool, slots: usize, to
     let mut received_in_window = 0u64;
     let mut lat: Vec<u32> = Vec::new();
     let mut connect_ms = 0u32;
+    let mut rng: u64 = 0x9E37_79B9_7F4A_7C15 ^ ((id as u64 + 1) << 17);
 
     while !STOP.load(Ordering::Relaxed) {
         // Drain output.
         loop {
             match rtc.poll_output().map_err(|e| e.to_string())? {
                 Output::Transmit(t) => {
-                    let _ = socket.send_to(&t.contents, t.destination);
+                    if !(connected && drop_packet(&mut rng)) {
+                        let _ = socket.send_to(&t.contents, t.destination);
+                    }
                 }
                 Output::Timeout(t) => {
                     next_timeout = t;
@@ -259,7 +299,7 @@ fn client(signal: SocketAddr, room: u32, id: u32, talker: bool, slots: usize, to
         let now = Instant::now();
         if connected && talker && now >= next_send {
             let ns = now_ns();
-            let payload = make_payload(id, seq as u32, ns);
+            let payload = make_payload_len(id, seq as u32, ns, len);
             if let Some(tx) = rtc.direct_api().stream_tx_by_mid(send_mid, None) {
                 tx.write_rtp(RtpWrite::new(pt, SeqNo::from(seq), (seq as u32).wrapping_mul(960), now, payload));
                 seq += 1;
@@ -268,7 +308,7 @@ fn client(signal: SocketAddr, room: u32, id: u32, talker: bool, slots: usize, to
                 }
             }
             rtc.handle_input(Input::Timeout(Instant::now())).map_err(|e| e.to_string())?;
-            next_send += Duration::from_millis(20);
+            next_send += interval;
             continue; // poll output to transmit immediately
         }
 
@@ -280,6 +320,9 @@ fn client(signal: SocketAddr, room: u32, id: u32, talker: bool, slots: usize, to
         socket.set_read_timeout(Some(wait)).unwrap();
         match socket.recv_from(&mut buf) {
             Ok((n, source)) => {
+                if connected && drop_packet(&mut rng) {
+                    continue;
+                }
                 if let Ok(contents) = buf[..n].try_into() {
                     let input = Input::Receive(Instant::now(), Receive { proto: Protocol::Udp, source, destination: local, contents });
                     rtc.handle_input(input).map_err(|e| e.to_string())?;

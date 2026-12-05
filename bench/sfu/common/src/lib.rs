@@ -42,7 +42,12 @@ pub const PAYLOAD_LEN: usize = 120;
 
 /// Полезная нагрузка: [0..4) id отправителя, [4..8) номер пакета, [8..16) время отправки, нс.
 pub fn make_payload(client: u32, seq: u32, send_ns: u64) -> Vec<u8> {
-    let mut p = vec![0u8; PAYLOAD_LEN];
+    make_payload_len(client, seq, send_ns, PAYLOAD_LEN)
+}
+
+/// То же с произвольным размером (для «тяжёлых» потоков, имитирующих видео).
+pub fn make_payload_len(client: u32, seq: u32, send_ns: u64, len: usize) -> Vec<u8> {
+    let mut p = vec![0u8; len.max(16)];
     p[0..4].copy_from_slice(&client.to_be_bytes());
     p[4..8].copy_from_slice(&seq.to_be_bytes());
     p[8..16].copy_from_slice(&send_ns.to_be_bytes());

@@ -1,0 +1,11 @@
+[package]
+name = "sfu-mediasoup"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+common = { path = "../common" }
+mediasoup = "0.34"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+serde_json = "1"
