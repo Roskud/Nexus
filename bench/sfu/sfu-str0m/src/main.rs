@@ -96,31 +96,43 @@ fn run(socket: UdpSocket, rx: Receiver<(u32, u32, Rtc)>) {
         let wait = next.saturating_duration_since(now).clamp(Duration::from_micros(500), Duration::from_millis(100));
         socket.set_read_timeout(Some(wait)).unwrap();
 
-        match socket.recv_from(&mut buf) {
-            Ok((n, source)) => {
-                let now = Instant::now();
-                if let Ok(contents) = buf[..n].try_into() {
-                    let input = Input::Receive(now, Receive { proto: Protocol::Udp, source, destination: local, contents });
-                    let idx = match by_addr.get(&source) {
-                        Some(&i) if i < clients.len() => Some(i),
-                        _ => {
-                            let found = clients.iter().position(|c| c.rtc.accepts(&input));
-                            if let Some(i) = found {
-                                by_addr.insert(source, i);
+        // Batch receive: one blocking read (with timeout), then drain what is already queued.
+        socket.set_nonblocking(false).unwrap();
+        let mut got = 0usize;
+        loop {
+            match socket.recv_from(&mut buf) {
+                Ok((n, source)) => {
+                    got += 1;
+                    let now = Instant::now();
+                    if let Ok(contents) = buf[..n].try_into() {
+                        let input = Input::Receive(now, Receive { proto: Protocol::Udp, source, destination: local, contents });
+                        let idx = match by_addr.get(&source) {
+                            Some(&i) if i < clients.len() => Some(i),
+                            _ => {
+                                let found = clients.iter().position(|c| c.rtc.accepts(&input));
+                                if let Some(i) = found {
+                                    by_addr.insert(source, i);
+                                }
+                                found
                             }
-                            found
+                        };
+                        if let Some(i) = idx {
+                            if clients[i].rtc.handle_input(input).is_err() {
+                                clients[i].rtc.disconnect();
+                            }
+                            drive(&mut clients[i], &socket, &mut queue);
                         }
-                    };
-                    if let Some(i) = idx {
-                        if clients[i].rtc.handle_input(input).is_err() {
-                            clients[i].rtc.disconnect();
-                        }
-                        drive(&mut clients[i], &socket, &mut queue);
+                    }
+                    if got == 1 {
+                        socket.set_nonblocking(true).unwrap();
+                    }
+                    if got >= 128 {
+                        break;
                     }
                 }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
+                Err(e) => panic!("recv: {e}"),
             }
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-            Err(e) => panic!("recv: {e}"),
         }
 
         forward(&mut clients, &socket, &mut queue);
@@ -171,10 +183,11 @@ fn drive(c: &mut Client, socket: &UdpSocket, queue: &mut Vec<Fwd>) {
 }
 
 fn forward(clients: &mut [Client], socket: &UdpSocket, queue: &mut Vec<Fwd>) {
+    let mut dirty = vec![false; clients.len()];
     while !queue.is_empty() {
         let batch: Vec<Fwd> = std::mem::take(queue);
         for Fwd::Packet { room, origin, pkt } in batch {
-            for c in clients.iter_mut() {
+            for (i, c) in clients.iter_mut().enumerate() {
                 if c.room != room || c.id == origin {
                     continue;
                 }
@@ -193,8 +206,14 @@ fn forward(clients: &mut [Client], socket: &UdpSocket, queue: &mut Vec<Fwd>) {
                     RtpWrite::new(pkt.header.payload_type, pkt.seq_no, pkt.header.timestamp, pkt.timestamp, pkt.payload.clone())
                         .marker(pkt.header.marker),
                 );
-                // str0m schedules written packets on the next time input: feed "now" so it goes out immediately.
-                if c.rtc.handle_input(Input::Timeout(Instant::now())).is_err() {
+                dirty[i] = true;
+            }
+        }
+        // str0m schedules written packets on the next time input: one "now" per touched client sends the whole batch.
+        let now = Instant::now();
+        for (i, c) in clients.iter_mut().enumerate() {
+            if std::mem::take(&mut dirty[i]) {
+                if c.rtc.handle_input(Input::Timeout(now)).is_err() {
                     c.rtc.disconnect();
                 }
                 drive(c, socket, queue);
