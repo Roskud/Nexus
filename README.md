@@ -18,7 +18,7 @@
 | 05 | [Безопасность и модель угроз](docs/architecture/05-threat-model.md) | Нарушители, защиты, честные ограничения |
 | 06 | [Риски](docs/architecture/06-risks.md) | Технические риски и меры |
 | 07 | [Структура проекта](docs/architecture/07-project-structure.md) | Workspace, crates, зависимости, установка на сервер, CI |
-| 08 | [Решения владельца](docs/architecture/08-decisions.md) | Копии в `Roskud/backup`, регистрация без почты до SMTP |
+| 08 | [Решения владельца](docs/architecture/08-decisions.md) | Копии в `Roskud/backup`, подтверждение регистрации через Telegram-бота |
 | — | [Дорожная карта](docs/ROADMAP.md) | Этапы и критерии готовности |
 
 ## Сборка каркаса

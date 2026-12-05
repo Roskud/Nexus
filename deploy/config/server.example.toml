@@ -30,12 +30,14 @@ temp_room_inactive_days = 4
 ip_log_days = 90
 audit_days = 365
 
-[mail]
-enabled = false                       # включить, когда будет SMTP (docs/architecture/08-decisions.md §2)
-smtp_host = "smtp.example.ru"
-smtp_port = 465
-from = "NEXUS <no-reply@example.ru>"
-password_file = "/etc/nexus/secrets/smtp.password"
+[telegram]
+bot_username = "NexusBot"            # создаётся владельцем в @BotFather
+token_file = "/etc/nexus/secrets/telegram-bot.token"
+api_base = "https://api.telegram.org"  # можно заменить на Local Bot API server / прокси
+code_ttl_minutes = 10
+code_attempts = 5
+one_account_per_telegram = true
+notify_new_device = true
 
 [backup]
 interval_minutes = 60
@@ -47,8 +49,7 @@ github_release_tag = "backups"
 github_token_file = "/etc/nexus/secrets/backup-github.token"
 
 [auth]
-email_mode = "off"                    # off | optional | required
-registration_pow_bits = 22            # сложность proof-of-work, ~3–5 с на клиенте (уточнить замером)
+registration_draft_minutes = 15
 require_admin_approval = false        # аварийный переключатель против ботов
 argon2_m_kib = 19456
 argon2_t = 2

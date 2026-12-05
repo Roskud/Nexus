@@ -97,7 +97,7 @@
 | HTTP для вложений | `hyper` (минимально) — тот же порт, что и WebSocket |
 | Сериализация | `prost` (protobuf) |
 | БД | `rusqlite` (bundled), собственный DB-writer |
-| SMTP | `lettre` (rustls) |
+| Telegram-бот | Bot API через `hyper` + `rustls` напрямую (2 метода: `getUpdates`, `sendMessage`); тяжёлые фреймворки ботов не нужны |
 | Метрики | собственные счётчики + `/proc`; экспорт в `nexus-admin status`. Prometheus — только по согласованию |
 | Логи | `tracing` → journald |
 | Конфиг | `serde` + `toml` |
