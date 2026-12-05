@@ -11,4 +11,6 @@
 - [Оценка нагрузки и бюджеты ресурсов](docs/architecture/03-capacity.md)
 - [Безопасность, E2EE, модель угроз](docs/architecture/04-security.md)
 - [Риски](docs/architecture/05-risks.md)
+- [Журнал решений](docs/architecture/06-decisions.md)
+- [Настройка почты (SMTP)](docs/ops/email.md)
 - [Дорожная карта](docs/ROADMAP.md)
