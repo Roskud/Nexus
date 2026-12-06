@@ -117,6 +117,20 @@ pub const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX device_links_by_account ON device_links(account_id);
     "#,
+    // v3: голосовые комнаты (этап 5).
+    r#"
+    CREATE TABLE rooms (
+        id              INTEGER PRIMARY KEY,
+        name            TEXT NOT NULL,
+        owner_id        INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,  -- удаление аккаунта удаляет его комнату
+        private         INTEGER NOT NULL DEFAULT 0,
+        password_hash   TEXT,                   -- Argon2id; только пропуск на сервере, к ключам E2EE отношения не имеет
+        persistent      INTEGER NOT NULL DEFAULT 0,
+        created_at      INTEGER NOT NULL,
+        last_active_at  INTEGER NOT NULL
+    );
+    CREATE INDEX rooms_by_owner ON rooms(owner_id);
+    "#,
 ];
 
 fn configure(conn: &Connection) -> rusqlite::Result<()> {

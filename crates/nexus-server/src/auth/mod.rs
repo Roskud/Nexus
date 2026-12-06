@@ -754,6 +754,11 @@ impl AuthService {
         &self.db
     }
 
+    /// Хешер паролей (общий семафор Argon2id — для паролей комнат тоже).
+    pub fn hasher(&self) -> PasswordHasherPool {
+        self.hasher.clone()
+    }
+
     pub async fn admin_unbind_device(&self, device_id: i64, actor: &str) -> AuthResult<bool> {
         let now = self.clock.now();
         let a = actor.to_string();

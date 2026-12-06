@@ -9,6 +9,7 @@ pub mod config;
 pub mod db;
 pub mod gateway;
 pub mod metrics;
+pub mod rooms;
 pub mod systemd;
 pub mod telegram;
 pub mod tls;
