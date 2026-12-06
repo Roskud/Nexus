@@ -9,3 +9,4 @@ publish = false
 [dependencies]
 nexus-common = { path = "../nexus-common" }
 nexus-rtp = { path = "../nexus-rtp" }
+opus = "0.4"
