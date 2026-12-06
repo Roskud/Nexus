@@ -50,7 +50,48 @@ pub struct LinkRequest {
     pub device_name: String,
 }
 
+fn put(b: &mut Vec<u8>, f: &[u8]) {
+    b.extend_from_slice(&(f.len() as u32).to_be_bytes());
+    b.extend_from_slice(f);
+}
+
+fn take<'a>(b: &mut &'a [u8]) -> Option<&'a [u8]> {
+    if b.len() < 4 {
+        return None;
+    }
+    let n = u32::from_be_bytes(b[..4].try_into().ok()?) as usize;
+    if n > 8192 || b.len() < 4 + n {
+        return None;
+    }
+    let f = &b[4..4 + n];
+    *b = &b[4 + n..];
+    Some(f)
+}
+
 impl LinkRequest {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = vec![1u8];
+        put(&mut b, &self.device_key);
+        put(&mut b, &self.mls_signature_key);
+        put(&mut b, &self.hpke_public);
+        put(&mut b, self.device_name.as_bytes());
+        b
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (v, mut b) = bytes.split_first()?;
+        if *v != 1 {
+            return None;
+        }
+        let r = Self {
+            device_key: take(&mut b)?.try_into().ok()?,
+            mls_signature_key: take(&mut b)?.to_vec(),
+            hpke_public: take(&mut b)?.to_vec(),
+            device_name: String::from_utf8(take(&mut b)?.to_vec()).ok()?,
+        };
+        b.is_empty().then_some(r)
+    }
+
     /// Код для сверки (старое устройство показывает его рядом с запросом).
     pub fn code(&self) -> [String; 6] {
         link_code(&self.device_key, &self.mls_signature_key, &self.hpke_public)
@@ -65,6 +106,29 @@ pub struct LinkApproval {
     pub enc: Vec<u8>,
     /// AIK (32) || AAK (32), зашифровано; AAD привязывает к сертификату.
     pub ciphertext: Vec<u8>,
+}
+
+impl LinkApproval {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = vec![1u8];
+        put(&mut b, &self.cert.to_bytes());
+        put(&mut b, &self.enc);
+        put(&mut b, &self.ciphertext);
+        b
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (v, mut b) = bytes.split_first()?;
+        if *v != 1 {
+            return None;
+        }
+        let r = Self {
+            cert: DeviceCert::from_bytes(take(&mut b)?).ok()?,
+            enc: take(&mut b)?.to_vec(),
+            ciphertext: take(&mut b)?.to_vec(),
+        };
+        b.is_empty().then_some(r)
+    }
 }
 
 fn aad(cert: &DeviceCert) -> Vec<u8> {
@@ -202,7 +266,9 @@ mod tests {
         let req = new.request();
         // Коды на двух экранах совпадают.
         assert_eq!(req.code(), new.code());
+        assert_eq!(LinkRequest::from_bytes(&req.to_bytes()).unwrap(), req);
         let approval = approve(&keys.account, &keys.archive, &req, 1_800_000_000).unwrap();
+        let approval = LinkApproval::from_bytes(&approval.to_bytes()).unwrap();
         let linked = new.accept(&approval).unwrap();
         assert_eq!(linked.account.verifying_key(), keys.account.verifying_key());
         linked.cert.verify(&keys.account_public()).unwrap();

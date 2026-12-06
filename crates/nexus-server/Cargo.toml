@@ -7,6 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+nexus-crypto = { path = "../nexus-crypto", default-features = false }
 nexus-common = { path = "../nexus-common" }
 nexus-proto = { path = "../nexus-proto" }
 nexus-rtp = { path = "../nexus-rtp" }

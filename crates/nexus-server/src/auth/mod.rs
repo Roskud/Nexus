@@ -1,6 +1,7 @@
 //! Аккаунты, регистрация через Telegram, вход, сессии, Device Lock.
 //! Схема — docs/architecture/03-e2ee-identity.md и 08-decisions.md §2–3.
 
+pub mod linking;
 pub mod password;
 pub mod ratelimit;
 
@@ -98,6 +99,16 @@ pub enum AuthError {
     SessionInvalid,
     #[error("неверная подпись")]
     BadSignature,
+    #[error(
+        "это устройство ещё не подтверждено — подтвердите его со старого устройства или введите фразу"
+    )]
+    NotTrusted,
+    #[error("устройство уже подтверждено")]
+    AlreadyTrusted,
+    #[error("запрос на подключение не найден или истёк")]
+    LinkNotFound,
+    #[error("сертификат устройства недействителен")]
+    BadCertificate,
     #[error("внутренняя ошибка")]
     Db(#[from] DbError),
 }
@@ -774,6 +785,7 @@ impl AuthService {
                 Ok(())
             })
             .await?;
+        self.cleanup_links(now).await?;
         self.limiter.gc(3600, now);
         Ok(())
     }

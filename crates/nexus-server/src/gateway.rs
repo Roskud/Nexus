@@ -421,6 +421,10 @@ fn error_reply(id: u64, e: AuthError) -> ServerMsg {
         AuthError::PendingApproval => ("pending_approval", 0),
         AuthError::SessionInvalid => ("session_invalid", 0),
         AuthError::BadSignature => ("bad_signature", 0),
+        AuthError::NotTrusted => ("device_not_trusted", 0),
+        AuthError::AlreadyTrusted => ("device_already_trusted", 0),
+        AuthError::LinkNotFound => ("link_not_found", 0),
+        AuthError::BadCertificate => ("bad_certificate", 0),
         AuthError::Db(err) => {
             tracing::error!("db error: {err}");
             ("internal", 0)

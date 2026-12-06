@@ -104,6 +104,19 @@ pub const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX audit_log_at ON audit_log(at);
     "#,
+    // v2: сертификаты устройств (подпись ключом аккаунта) и подключение новых устройств.
+    r#"
+    ALTER TABLE devices ADD COLUMN cert BLOB;   -- DeviceCert (nexus-crypto), проверен сервером
+    CREATE TABLE device_links (
+        device_id       INTEGER PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,  -- новое устройство
+        account_id      INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        request         BLOB NOT NULL,          -- запрос нового устройства (открытые ключи, без секретов)
+        approval        BLOB,                   -- ответ старого устройства: ключи под HPKE, сервер не читает
+        created_at      INTEGER NOT NULL,
+        expires_at      INTEGER NOT NULL
+    );
+    CREATE INDEX device_links_by_account ON device_links(account_id);
+    "#,
 ];
 
 fn configure(conn: &Connection) -> rusqlite::Result<()> {
@@ -360,7 +373,7 @@ mod tests {
     #[test]
     fn migrations_are_idempotent() {
         let mut c = Connection::open_in_memory().unwrap();
-        assert_eq!(migrate(&mut c).unwrap(), 1);
-        assert_eq!(migrate(&mut c).unwrap(), 1);
+        assert_eq!(migrate(&mut c).unwrap(), MIGRATIONS.len() as u32);
+        assert_eq!(migrate(&mut c).unwrap(), MIGRATIONS.len() as u32);
     }
 }
