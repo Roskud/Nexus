@@ -23,6 +23,8 @@ use sframe::frame::{EncryptedFrameView, MediaFrameView, MonotonicCounter};
 use sframe::key::{DecryptionKey, EncryptionKey};
 use sframe::mls::{MlsKeyId, MlsKeyIdBitRange};
 
+use crate::device::DeviceCert;
+
 /// Набор MLS: X25519 + AES-128-GCM + SHA-256 + Ed25519.
 pub const MLS_CS: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
 /// Набор SFrame: AES-128-GCM, тег 16 байт.
@@ -45,6 +47,8 @@ pub enum RoomError {
     Sframe(String),
     #[error("no key for epoch {0}")]
     NoKey(u64),
+    #[error("untrusted member: {0}")]
+    Untrusted(String),
 }
 
 fn mls<E: std::fmt::Debug>(e: E) -> RoomError {
@@ -61,6 +65,38 @@ fn join_config() -> MlsGroupJoinConfig {
         .wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
         .build()
 }
+
+/// Новый ключ подписи MLS устройства (его открытая часть вписывается в сертификат устройства).
+pub fn new_mls_signer() -> SignatureKeyPair {
+    SignatureKeyPair::new(MLS_CS.signature_algorithm()).expect("keygen")
+}
+
+/// Проверка участника группы: учётные данные — сертификат устройства, подписанный ключом аккаунта;
+/// ключ подписи листа MLS совпадает с вписанным в сертификат; аккаунт принимает приложение.
+fn validate_member(
+    credential: &Credential,
+    signature_key: &[u8],
+    verifier: &AccountVerifier,
+) -> Result<DeviceCert, RoomError> {
+    let basic = BasicCredential::try_from(credential.clone())
+        .map_err(|_| RoomError::Untrusted("unsupported credential".into()))?;
+    let cert = DeviceCert::from_bytes(basic.identity())
+        .map_err(|_| RoomError::Untrusted("credential is not a device certificate".into()))?;
+    cert.verify(&cert.account_key)
+        .map_err(|_| RoomError::Untrusted("device certificate signature is invalid".into()))?;
+    if cert.mls_signature_key != signature_key {
+        return Err(RoomError::Untrusted(
+            "MLS key does not match the device certificate".into(),
+        ));
+    }
+    if !verifier(&cert) {
+        return Err(RoomError::Untrusted("unknown account".into()));
+    }
+    Ok(cert)
+}
+
+/// Решение приложения, известен ли аккаунт (ключ аккаунта с сервера / закреплённый при первом контакте).
+pub type AccountVerifier = Box<dyn Fn(&DeviceCert) -> bool + Send>;
 
 fn new_identity(provider: &OpenMlsRustCrypto, name: &str) -> (SignatureKeyPair, CredentialWithKey) {
     let signer = SignatureKeyPair::new(MLS_CS.signature_algorithm()).expect("keygen");
@@ -147,6 +183,7 @@ pub struct Member {
     provider: OpenMlsRustCrypto,
     signer: SignatureKeyPair,
     cwk: CredentialWithKey,
+    verifier: AccountVerifier,
     group: Option<MlsGroup>,
     pub policy: KeyPolicy,
     epochs: VecDeque<EpochKeys>,
@@ -158,14 +195,85 @@ pub struct Member {
 }
 
 impl Member {
-    pub fn new(name: &str, policy: KeyPolicy) -> Self {
+    /// Устройство с настоящим сертификатом (выпущен ключом аккаунта, см. `device::DeviceCert`).
+    /// В сертификат должна быть вписана открытая часть `signer`.
+    pub fn with_cert(
+        signer: SignatureKeyPair,
+        cert: DeviceCert,
+        policy: KeyPolicy,
+    ) -> Result<Self, RoomError> {
+        if cert.mls_signature_key != signer.public() {
+            return Err(RoomError::Untrusted(
+                "certificate is for another MLS key".into(),
+            ));
+        }
+        cert.verify(&cert.account_key)
+            .map_err(|_| RoomError::Untrusted("own certificate is invalid".into()))?;
         let provider = OpenMlsRustCrypto::default();
-        let (signer, cwk) = new_identity(&provider, name);
-        Self {
-            name: name.to_string(),
+        signer.store(provider.storage()).map_err(mls)?;
+        let cwk = CredentialWithKey {
+            credential: BasicCredential::new(cert.to_bytes()).into(),
+            signature_key: signer.public().into(),
+        };
+        Ok(Self::assemble(
+            cert.device_name.clone(),
             provider,
             signer,
             cwk,
+            policy,
+        ))
+    }
+
+    /// Для тестов и симулятора: устройство случайного аккаунта с действительным сертификатом.
+    pub fn new(name: &str, policy: KeyPolicy) -> Self {
+        let mut seed = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut seed);
+        let account = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let signer = new_mls_signer();
+        let cert = DeviceCert::issue(
+            &account,
+            account.verifying_key().to_bytes(),
+            signer.public().to_vec(),
+            name,
+            0,
+        );
+        Self::with_cert(signer, cert, policy).expect("valid test identity")
+    }
+
+    /// Только для тестов атак: произвольные учётные данные в обход проверок `with_cert`.
+    #[cfg(test)]
+    fn with_raw_credential(
+        signer: SignatureKeyPair,
+        credential_bytes: Vec<u8>,
+        name: &str,
+    ) -> Self {
+        let provider = OpenMlsRustCrypto::default();
+        signer.store(provider.storage()).unwrap();
+        let cwk = CredentialWithKey {
+            credential: BasicCredential::new(credential_bytes).into(),
+            signature_key: signer.public().into(),
+        };
+        Self::assemble(name.into(), provider, signer, cwk, KeyPolicy::default())
+    }
+
+    /// Проверщик аккаунтов (по умолчанию — любой аккаунт с самосогласованным сертификатом).
+    pub fn set_account_verifier(&mut self, v: AccountVerifier) {
+        self.verifier = v;
+    }
+
+    fn assemble(
+        name: String,
+        provider: OpenMlsRustCrypto,
+        signer: SignatureKeyPair,
+        cwk: CredentialWithKey,
+        policy: KeyPolicy,
+    ) -> Self {
+        Self {
+            name,
+            provider,
+            signer,
+            cwk,
+            verifier: Box::new(|_| true),
             group: None,
             policy,
             epochs: VecDeque::new(),
@@ -206,7 +314,9 @@ impl Member {
         g.members()
             .find(|m| {
                 BasicCredential::try_from(m.credential.clone())
-                    .is_ok_and(|c| c.identity() == name.as_bytes())
+                    .ok()
+                    .and_then(|c| DeviceCert::from_bytes(c.identity()).ok())
+                    .is_some_and(|cert| cert.device_name == name)
             })
             .map(|m| m.index.u32())
     }
@@ -269,6 +379,11 @@ impl Member {
             .finalize(&self.provider)
             .map_err(mls)?;
         let (commit, _, _) = bundle.into_contents();
+        // Новый участник проверяет всех, кто уже в комнате (себя — не нужно).
+        let own = group.own_leaf_index();
+        for m in group.members().filter(|m| m.index != own) {
+            validate_member(&m.credential, &m.signature_key, &self.verifier)?;
+        }
         self.group = Some(group);
         self.on_new_epoch(now, true)?;
         commit.tls_serialize_detached().map_err(mls)
@@ -291,6 +406,23 @@ impl Member {
         let processed = g.process_message(&self.provider, pm).map_err(mls)?;
         match processed.into_content() {
             ProcessedMessageContent::StagedCommitMessage(c) => {
+                // Проверка новых участников ДО применения: добавленные предложениями и вошедшие
+                // через External Commit (лист пути обновления).
+                for add in c.add_proposals() {
+                    let leaf = add.add_proposal().key_package().leaf_node();
+                    validate_member(
+                        leaf.credential(),
+                        leaf.signature_key().as_slice(),
+                        &self.verifier,
+                    )?;
+                }
+                if let Some(leaf) = c.update_path_leaf_node() {
+                    validate_member(
+                        leaf.credential(),
+                        leaf.signature_key().as_slice(),
+                        &self.verifier,
+                    )?;
+                }
                 g.merge_staged_commit(&self.provider, *c).map_err(mls)?;
                 if g.is_active() {
                     self.on_new_epoch(now, false)?;
@@ -531,5 +663,95 @@ mod tests {
         a.tick(t1);
         assert!(a.decrypt(&old, t1).is_err());
         let _ = b.encrypt(b"y", t1).unwrap();
+    }
+
+    fn account(b: u8) -> ed25519_dalek::SigningKey {
+        ed25519_dalek::SigningKey::from_bytes(&[b; 32])
+    }
+
+    fn real(acc: &ed25519_dalek::SigningKey, name: &str) -> Member {
+        let signer = new_mls_signer();
+        let cert = DeviceCert::issue(acc, [7; 32], signer.public().to_vec(), name, 0);
+        Member::with_cert(signer, cert, KeyPolicy::default()).unwrap()
+    }
+
+    #[test]
+    fn forged_certificate_is_rejected_by_room() {
+        let server = ServerSender::new();
+        let mut alice = real(&account(1), "alice");
+        let gi = alice.create_room(&server, now()).unwrap();
+        // Злоумышленник подписал сертификат своим ключом, но вписал ключ аккаунта жертвы.
+        let signer = new_mls_signer();
+        let mut cert =
+            DeviceCert::issue(&account(66), [7; 32], signer.public().to_vec(), "victim", 0);
+        cert.account_key = account(2).verifying_key().to_bytes();
+        let mut evil = Member::with_raw_credential(signer, cert.to_bytes(), "victim");
+        let commit = evil.join_external(&gi, now()).unwrap();
+        let before = alice.epoch();
+        assert!(matches!(
+            alice.handle(&commit, now()),
+            Err(RoomError::Untrusted(_))
+        ));
+        assert_eq!(
+            alice.epoch(),
+            before,
+            "commit with a forged member must not be applied"
+        );
+    }
+
+    #[test]
+    fn stolen_certificate_with_other_mls_key_is_rejected() {
+        let server = ServerSender::new();
+        let mut alice = real(&account(1), "alice");
+        let gi = alice.create_room(&server, now()).unwrap();
+        // Настоящий сертификат Боба, но ключ MLS — чужой (у вора нет ключа Боба).
+        let bob_signer = new_mls_signer();
+        let bob_cert =
+            DeviceCert::issue(&account(2), [8; 32], bob_signer.public().to_vec(), "bob", 0);
+        let mut thief = Member::with_raw_credential(new_mls_signer(), bob_cert.to_bytes(), "bob");
+        let commit = thief.join_external(&gi, now()).unwrap();
+        assert!(matches!(
+            alice.handle(&commit, now()),
+            Err(RoomError::Untrusted(_))
+        ));
+        // Свой сертификат для чужого ключа нельзя даже использовать локально.
+        assert!(Member::with_cert(new_mls_signer(), bob_cert, KeyPolicy::default()).is_err());
+    }
+
+    #[test]
+    fn unknown_account_is_rejected_by_verifier() {
+        let server = ServerSender::new();
+        let mut alice = real(&account(1), "alice");
+        let known = [
+            account(1).verifying_key().to_bytes(),
+            account(2).verifying_key().to_bytes(),
+        ];
+        alice.set_account_verifier(Box::new(move |c| known.contains(&c.account_key)));
+        let gi = alice.create_room(&server, now()).unwrap();
+        let mut carol = real(&account(3), "carol");
+        let commit = carol.join_external(&gi, now()).unwrap();
+        assert!(matches!(
+            alice.handle(&commit, now()),
+            Err(RoomError::Untrusted(_))
+        ));
+        // Известный аккаунт проходит.
+        let mut bob = real(&account(2), "bob");
+        let commit = bob.join_external(&gi, now()).unwrap();
+        alice.handle(&commit, now()).unwrap();
+        assert_eq!(alice.member_count(), 2);
+        assert_eq!(alice.leaf_of("bob"), bob.leaf());
+    }
+
+    #[test]
+    fn joiner_refuses_room_with_untrusted_member() {
+        let server = ServerSender::new();
+        let mut fake =
+            Member::with_raw_credential(new_mls_signer(), b"just a name".to_vec(), "fake");
+        let gi = fake.create_room(&server, now()).unwrap();
+        let mut bob = real(&account(2), "bob");
+        assert!(matches!(
+            bob.join_external(&gi, now()),
+            Err(RoomError::Untrusted(_))
+        ));
     }
 }
