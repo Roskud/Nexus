@@ -25,6 +25,7 @@ impl Notifier for NoNotify {
 struct Server {
     pin: ServerPin,
     auth: Arc<AuthService>,
+    gw: Arc<Gateway>,
     _dir: tempfile::TempDir,
 }
 
@@ -71,8 +72,9 @@ async fn start(limits: GatewayLimits) -> Server {
         eph,
         Arc::new(SystemClock),
     )));
-    tokio::spawn(gw.serve(listener, acceptor));
+    tokio::spawn(gw.clone().serve(listener, acceptor));
     Server {
+        gw,
         pin: ServerPin {
             addr,
             pins: vec![pin],
@@ -113,6 +115,14 @@ fn err_code(b: &S) -> &str {
 
 /// Регистрация целиком по сети; бот имитируется прямым вызовом сервиса.
 async fn register(s: &Server, user: &str, tg: i64, dk: &SigningKey) -> String {
+    let r = register_reply(s, user, tg, dk).await;
+    let S::Session(sess) = r else { panic!("{r:?}") };
+    assert!(sess.new_device);
+    sess.token
+}
+
+/// То же, но возвращает ответ последнего шага (для проверки отказов).
+async fn register_reply(s: &Server, user: &str, tg: i64, dk: &SigningKey) -> S {
     let mut c = connect(&s.pin).await.unwrap();
     assert_eq!(
         c.key_exchange_group().as_deref(),
@@ -144,19 +154,15 @@ async fn register(s: &Server, user: &str, tg: i64, dk: &SigningKey) -> String {
         .unwrap();
     assert!(matches!(r, S::Ok(_)), "{r:?}");
     let (ak, rk) = (key(), key());
-    let r = c
-        .request(C::RegisterComplete(RegisterComplete {
-            draft_id: d.draft_id,
-            start_token: d.start_token,
-            account_key: ak.verifying_key().to_bytes().to_vec(),
-            recovery_key: rk.verifying_key().to_bytes().to_vec(),
-            device: Some(dev(dk, format!("hw-{user}").as_bytes())),
-        }))
-        .await
-        .unwrap();
-    let S::Session(sess) = r else { panic!("{r:?}") };
-    assert!(sess.new_device);
-    sess.token
+    c.request(C::RegisterComplete(RegisterComplete {
+        draft_id: d.draft_id,
+        start_token: d.start_token,
+        account_key: ak.verifying_key().to_bytes().to_vec(),
+        recovery_key: rk.verifying_key().to_bytes().to_vec(),
+        device: Some(dev(dk, format!("hw-{user}").as_bytes())),
+    }))
+    .await
+    .unwrap()
 }
 
 async fn resume(
@@ -1095,4 +1101,253 @@ async fn room_chat_over_network() {
         .await
         .unwrap();
     assert_eq!(n, 1);
+}
+
+/// Модерация по сети: права по ролям, mute, перемещение, исключение, предупреждение, бан с
+/// отключением и запретом входа, разбан. Пострадавший видит действие, но не автора.
+#[tokio::test]
+async fn moderation_over_network() {
+    use nexus_proto::{CreateRoom, JoinRoom, ModAction, Moderate, RoomRef, event::Kind as Ev};
+    use nexus_server::rooms::Role;
+    let s = start(GatewayLimits::default()).await;
+    let keys: Vec<SigningKey> = (0..4).map(|_| key()).collect();
+    let names = ["boss", "modr", "ivan", "petr"];
+    let mut tokens = Vec::new();
+    for (i, n) in names.iter().enumerate() {
+        tokens.push(register(&s, n, 60 + i as i64, &keys[i]).await);
+    }
+    let mut conns = Vec::new();
+    let mut ids = Vec::new();
+    for i in 0..4 {
+        let (c, r) = resume(&s, &tokens[i], &keys[i]).await;
+        let S::Authenticated(a) = r else { panic!() };
+        conns.push(c);
+        ids.push(a);
+    }
+    let md = s.gw.moderation();
+    md.set_role(None, ids[0].account_id, Role::Admin)
+        .await
+        .unwrap();
+    md.set_role(None, ids[1].account_id, Role::Moderator)
+        .await
+        .unwrap();
+    let (boss, rest) = conns.split_at_mut(1);
+    let (modr, rest) = rest.split_at_mut(1);
+    let (ivan, petr) = rest.split_at_mut(1);
+    let (boss, modr, ivan, petr) = (&mut boss[0], &mut modr[0], &mut ivan[0], &mut petr[0]);
+    let ivan_id = ids[2].account_id;
+
+    let mk = |c: &'static str| {
+        C::CreateRoom(CreateRoom {
+            name: c.into(),
+            ..Default::default()
+        })
+    };
+    let S::RoomCreated(RoomRef { room_id: r1 }) = boss.request(mk("Первая")).await.unwrap()
+    else {
+        panic!()
+    };
+    let S::RoomCreated(RoomRef { room_id: r2 }) = modr.request(mk("Вторая")).await.unwrap()
+    else {
+        panic!()
+    };
+    assert!(matches!(
+        ivan.request(C::JoinRoom(JoinRoom {
+            room_id: r1,
+            password: String::new()
+        }))
+        .await
+        .unwrap(),
+        S::Ok(_)
+    ));
+    let act = |action: ModAction, target: i64| Moderate {
+        action: action as i32,
+        target_account: target,
+        reason: "тест".into(),
+        ..Default::default()
+    };
+    let notice = async |c: &mut nexus_client_core::net::Connection| loop {
+        let e = tokio::time::timeout(Duration::from_secs(5), c.next_event())
+            .await
+            .expect("notice")
+            .unwrap();
+        if let Ev::ModerationNotice(n) = e {
+            break n;
+        }
+    };
+
+    // Обычный участник не модерирует; модератор не трогает администратора.
+    let r = petr
+        .request(C::Moderate(act(ModAction::Kick, ivan_id)))
+        .await
+        .unwrap();
+    assert_eq!(err_code(&r), "forbidden");
+    let r = modr
+        .request(C::Moderate(act(ModAction::Mute, ids[0].account_id)))
+        .await
+        .unwrap();
+    assert_eq!(err_code(&r), "forbidden");
+
+    // Mute.
+    assert!(matches!(
+        modr.request(C::Moderate(act(ModAction::Mute, ivan_id)))
+            .await
+            .unwrap(),
+        S::Ok(_)
+    ));
+    let n = notice(ivan).await;
+    assert_eq!(n.action, ModAction::Mute as i32);
+    assert!(md.muted(ivan_id).await.unwrap().is_some());
+    assert!(matches!(
+        modr.request(C::Moderate(act(ModAction::Unmute, ivan_id)))
+            .await
+            .unwrap(),
+        S::Ok(_)
+    ));
+    assert_eq!(notice(ivan).await.action, ModAction::Unmute as i32);
+
+    // Перемещение в другую комнату — без пароля и сверх лимита.
+    let mv = Moderate {
+        room_id: r2,
+        ..act(ModAction::Move, ivan_id)
+    };
+    assert!(matches!(
+        modr.request(C::Moderate(mv)).await.unwrap(),
+        S::Ok(_)
+    ));
+    let n = notice(ivan).await;
+    assert_eq!((n.action, n.room_id), (ModAction::Move as i32, r2));
+    assert_eq!(s.gw.rooms().room_of(ids[2].device_id), Some(r2));
+
+    // Исключение из комнаты.
+    assert!(matches!(
+        modr.request(C::Moderate(act(ModAction::Kick, ivan_id)))
+            .await
+            .unwrap(),
+        S::Ok(_)
+    ));
+    assert_eq!(notice(ivan).await.action, ModAction::Kick as i32);
+    assert_eq!(s.gw.rooms().room_of(ids[2].device_id), None);
+
+    // Предупреждение.
+    assert!(matches!(
+        modr.request(C::Moderate(act(ModAction::Warn, ivan_id)))
+            .await
+            .unwrap(),
+        S::Ok(_)
+    ));
+    assert_eq!(notice(ivan).await.reason, "тест");
+
+    // Модератор: бессрочный бан нельзя, роль назначать нельзя.
+    let r = modr
+        .request(C::Moderate(act(ModAction::Ban, ivan_id)))
+        .await
+        .unwrap();
+    assert_eq!(err_code(&r), "ban_too_long");
+    let r = modr
+        .request(C::Moderate(Moderate {
+            role: "moderator".into(),
+            ..act(ModAction::SetRole, ivan_id)
+        }))
+        .await
+        .unwrap();
+    assert_eq!(err_code(&r), "forbidden");
+
+    // Бан на час от модератора: соединение закрывается, вход и сессии не работают.
+    let ban = Moderate {
+        duration_s: 3600,
+        ..act(ModAction::Ban, ivan_id)
+    };
+    assert!(matches!(
+        modr.request(C::Moderate(ban)).await.unwrap(),
+        S::Ok(_)
+    ));
+    let closed = loop {
+        match tokio::time::timeout(Duration::from_secs(5), ivan.recv())
+            .await
+            .unwrap()
+        {
+            Ok(m) if matches!(&m.body, Some(S::Error(e)) if e.code == "banned") => {}
+            Ok(_) => continue,
+            Err(_) => break true,
+        }
+    };
+    assert!(closed, "соединение забаненного закрыто");
+    let (_, r) = resume(&s, &tokens[2], &keys[2]).await;
+    assert!(
+        matches!(err_code(&r), "session_invalid" | "banned"),
+        "{r:?}"
+    );
+    let mut c = connect(&s.pin).await.unwrap();
+    c.request(hello()).await.unwrap();
+    let r = c
+        .request(C::Login(Login {
+            username: "ivan".into(),
+            password: "correct horse battery".into(),
+            device: Some(dev(&keys[2], b"hw-ivan")),
+        }))
+        .await
+        .unwrap();
+    assert_eq!(err_code(&r), "banned");
+
+    // Разбан — только администратор; затем вход снова работает.
+    let r = modr
+        .request(C::Moderate(act(ModAction::Unban, ivan_id)))
+        .await
+        .unwrap();
+    assert_eq!(err_code(&r), "forbidden");
+    assert!(matches!(
+        boss.request(C::Moderate(act(ModAction::Unban, ivan_id)))
+            .await
+            .unwrap(),
+        S::Ok(_)
+    ));
+    let r = c
+        .request(C::Login(Login {
+            username: "ivan".into(),
+            password: "correct horse battery".into(),
+            device: Some(dev(&keys[2], b"hw-ivan")),
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(r, S::Session(_)), "{r:?}");
+
+    // Всё в журнале аудита, автор указан.
+    let n: i64 = s
+        .auth
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT count(*) FROM audit_log WHERE action LIKE 'mod.%' AND actor LIKE 'account:%'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(n >= 7, "записей аудита: {n}");
+}
+
+/// Бан по устройствам: после удаления аккаунта с этого компьютера нельзя завести новый,
+/// пока бан действует; по истечении/снятии — можно.
+#[tokio::test]
+async fn device_ban_survives_account_deletion() {
+    let s = start(GatewayLimits::default()).await;
+    let k = key();
+    register(&s, "zloy", 90, &k).await;
+    let md = s.gw.moderation();
+    let id = md.account_by_name("zloy").await.unwrap();
+    md.ban(None, id, Some(3600), true, "читы").await.unwrap();
+    s.auth.admin_delete_account("zloy", "test").await.unwrap();
+    // Тот же ключ устройства и то же оборудование («hw-<имя>» → другое имя даёт другой отпечаток,
+    // поэтому проверяем ключ устройства).
+    let r = register_reply(&s, "zloy2", 91, &k).await;
+    assert_eq!(err_code(&r), "banned", "{r:?}");
+    // Другой компьютер — можно; номер удалённого аккаунта новому не достаётся.
+    register(&s, "dobry", 92, &key()).await;
+    let new_id = md.account_by_name("dobry").await.unwrap();
+    assert!(
+        new_id > id,
+        "номер аккаунта переиспользован: {new_id} <= {id}"
+    );
 }

@@ -12,6 +12,7 @@ pub mod gateway;
 pub mod hub;
 pub mod metrics;
 pub mod mls_ds;
+pub mod moderation;
 pub mod rooms;
 pub mod systemd;
 pub mod telegram;

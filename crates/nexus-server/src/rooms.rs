@@ -514,9 +514,24 @@ impl RoomService {
         room_id: i64,
         password: Option<&str>,
     ) -> RoomResult<Option<i64>> {
+        self.join_inner(a, room_id, password, false).await
+    }
+
+    /// Перемещение модератором: без пароля и сверх лимита.
+    pub async fn force_join(&self, a: Authed, room_id: i64) -> RoomResult<Option<i64>> {
+        self.join_inner(a, room_id, None, true).await
+    }
+
+    async fn join_inner(
+        &self,
+        a: Authed,
+        room_id: i64,
+        password: Option<&str>,
+        forced: bool,
+    ) -> RoomResult<Option<i64>> {
         let row = self.row(room_id).await?;
         let owner = row.owner_id == a.account_id;
-        let admin = !owner && self.role(a.account_id).await?.is_admin();
+        let admin = forced || (!owner && self.role(a.account_id).await?.is_admin());
         if row.max_members > 0 && !owner && !admin {
             let p = self.presence.lock().unwrap();
             let full = p.rooms.get(&room_id).is_some_and(|m| {
@@ -580,6 +595,22 @@ impl RoomService {
             .get(&room_id)
             .map(|m| m.iter().map(|(d, a)| (*d, *a)).collect())
             .unwrap_or_default();
+        v.sort_unstable();
+        v
+    }
+
+    /// Устройства аккаунта, находящиеся в комнатах: (устройство, комната).
+    pub fn devices_of(&self, account_id: i64) -> Vec<(i64, i64)> {
+        let p = self.presence.lock().unwrap();
+        let mut v: Vec<(i64, i64)> = p
+            .rooms
+            .iter()
+            .flat_map(|(&room, m)| {
+                m.iter()
+                    .filter(move |(_, acc)| **acc == account_id)
+                    .map(move |(&d, _)| (d, room))
+            })
+            .collect();
         v.sort_unstable();
         v
     }

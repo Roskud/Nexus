@@ -56,6 +56,18 @@ impl Hub {
         v.len()
     }
 
+    /// Подключённые устройства аккаунта.
+    pub fn devices_of(&self, account_id: i64) -> Vec<i64> {
+        let m = self.conns.lock().unwrap();
+        let mut v: Vec<i64> = m
+            .iter()
+            .filter(|(_, (a, _))| *a == account_id)
+            .map(|(&d, _)| d)
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
     pub fn send(&self, device_id: i64, msg: ServerMsg) -> bool {
         let s = self
             .conns

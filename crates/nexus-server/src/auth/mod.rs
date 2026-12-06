@@ -109,11 +109,25 @@ pub enum AuthError {
     LinkNotFound,
     #[error("сертификат устройства недействителен")]
     BadCertificate,
+    #[error("{}", banned_text(*until, reason))]
+    Banned { until: Option<i64>, reason: String },
     #[error("внутренняя ошибка")]
     Db(#[from] DbError),
 }
 
 pub type AuthResult<T> = Result<T, AuthError>;
+
+fn banned_text(until: Option<i64>, reason: &str) -> String {
+    let mut t = match until {
+        Some(u) => format!("аккаунт заблокирован до {u} (unix-время)"),
+        None => "аккаунт заблокирован бессрочно".to_string(),
+    };
+    if !reason.is_empty() {
+        t.push_str(": ");
+        t.push_str(reason);
+    }
+    t
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyAlg {
@@ -439,13 +453,16 @@ impl AuthService {
                 if let Err(e) = device_lock_check(tx, None, &device.key, hw.as_deref())? {
                     return Ok(Err(e));
                 }
+                if let Some(e) = crate::moderation::hardware_banned(tx, &device.key, hw.as_deref(), now)? {
+                    return Ok(Err(e));
+                }
                 tx.execute(
-                    "INSERT INTO accounts(username, password_hash, telegram_id, account_key, recovery_key, approved, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    &format!("INSERT INTO accounts(id, username, password_hash, telegram_id, account_key, recovery_key, approved, created_at) VALUES ({}, ?1, ?2, ?3, ?4, ?5, ?6, ?7)", crate::db::NEXT_ACCOUNT_ID),
                     params![username, pw_hash, tg, ak, rk, approved, now],
                 )?;
                 let account_id = tx.last_insert_rowid();
                 tx.execute(
-                    "INSERT INTO devices(account_id, device_key, key_alg, hw_fingerprint, name, trusted, created_at, last_seen) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?6)",
+                    &format!("INSERT INTO devices(id, account_id, device_key, key_alg, hw_fingerprint, name, trusted, created_at, last_seen) VALUES ({}, ?1, ?2, ?3, ?4, ?5, 1, ?6, ?6)", crate::db::NEXT_DEVICE_ID),
                     params![account_id, device.key, device.alg.as_str(), hw, device.name, now],
                 )?;
                 let device_id = tx.last_insert_rowid();
@@ -533,6 +550,12 @@ impl AuthService {
                 if let Err(e) = device_lock_check(tx, Some(account_id), &device.key, hw.as_deref())? {
                     return Ok(Err(e));
                 }
+                if let Some((until, reason)) = crate::moderation::active_ban(tx, account_id, now)? {
+                    return Ok(Err(AuthError::Banned { until, reason }));
+                }
+                if let Some(e) = crate::moderation::hardware_banned(tx, &device.key, hw.as_deref(), now)? {
+                    return Ok(Err(e));
+                }
                 let existing: Option<i64> =
                     tx.query_row("SELECT id FROM devices WHERE device_key = ?1", [&device.key], |r| r.get(0)).optional()?;
                 let (device_id, new_device) = match existing {
@@ -542,7 +565,7 @@ impl AuthService {
                     }
                     None => {
                         tx.execute(
-                            "INSERT INTO devices(account_id, device_key, key_alg, hw_fingerprint, name, trusted, created_at, last_seen) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)",
+                            &format!("INSERT INTO devices(id, account_id, device_key, key_alg, hw_fingerprint, name, trusted, created_at, last_seen) VALUES ({}, ?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)", crate::db::NEXT_DEVICE_ID),
                             params![account_id, device.key, device.alg.as_str(), hw, device.name, now],
                         )?;
                         (tx.last_insert_rowid(), true)
@@ -602,6 +625,13 @@ impl AuthService {
         let Some((sid, account_id, device_id, key)) = row else {
             return Err(AuthError::SessionInvalid);
         };
+        if let Some((until, reason)) = self
+            .db
+            .read(move |c| Ok(crate::moderation::active_ban(c, account_id, now)?))
+            .await?
+        {
+            return Err(AuthError::Banned { until, reason });
+        }
         let vk = VerifyingKey::try_from(key.as_slice()).map_err(|_| AuthError::BadKey)?;
         let sig = Signature::from_slice(signature).map_err(|_| AuthError::BadSignature)?;
         let mut msg = AUTH_CONTEXT.to_vec();

@@ -74,6 +74,30 @@ enum UserCmd {
     Approve {
         username: String,
     },
+    /// Назначить роль: member, moderator, admin, owner (владельца — только здесь).
+    Role {
+        username: String,
+        role: String,
+    },
+    /// Забанить. Без --hours — бессрочно.
+    Ban {
+        username: String,
+        /// Срок в часах.
+        #[arg(long)]
+        hours: Option<f64>,
+        /// Также по устройствам и оборудованию (не войдёт и не зарегистрируется с этих ПК).
+        #[arg(long)]
+        devices: bool,
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    Unban {
+        username: String,
+    },
+    /// Баны, mute, предупреждения пользователя.
+    Sanctions {
+        username: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -118,6 +142,29 @@ fn main() {
         }
         Cmd::User(UserCmd::Approve { username }) => {
             call(&cli.config, Request::UserApprove { username })
+        }
+        Cmd::User(UserCmd::Role { username, role }) => {
+            call(&cli.config, Request::UserRole { username, role })
+        }
+        Cmd::User(UserCmd::Ban {
+            username,
+            hours,
+            devices,
+            reason,
+        }) => call(
+            &cli.config,
+            Request::UserBan {
+                username,
+                duration_s: hours.map(|h| (h * 3600.0).round().max(60.0) as i64),
+                devices,
+                reason,
+            },
+        ),
+        Cmd::User(UserCmd::Unban { username }) => {
+            call(&cli.config, Request::UserUnban { username })
+        }
+        Cmd::User(UserCmd::Sanctions { username }) => {
+            call(&cli.config, Request::UserSanctions { username })
         }
         Cmd::Device(DeviceCmd::List { username }) => {
             call(&cli.config, Request::DeviceList { username })

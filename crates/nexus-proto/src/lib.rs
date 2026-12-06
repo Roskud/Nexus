@@ -26,7 +26,7 @@ pub struct ClientMsg {
     pub request_id: u64,
     #[prost(
         oneof = "client_msg::Body",
-        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42"
+        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43"
     )]
     pub body: Option<client_msg::Body>,
 }
@@ -113,6 +113,9 @@ pub mod client_msg {
         /// чата новичку). Ответ — `Ok`.
         #[prost(message, tag = "42")]
         RoomSignal(RoomSignal),
+        /// Действие модерации (этап 6b). Ответ — `Ok`.
+        #[prost(message, tag = "43")]
+        Moderate(Moderate),
     }
 }
 
@@ -433,6 +436,61 @@ pub struct RoomSignal {
     pub from_account: i64,
 }
 
+/// Действия модерации.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum ModAction {
+    Unspecified = 0,
+    /// Серверный mute (голос перестаёт пересылаться). `duration_s` 0 — бессрочно.
+    Mute = 1,
+    Unmute = 2,
+    /// Переместить в комнату `room_id` (без пароля и сверх лимита).
+    Move = 3,
+    /// Исключить из текущей комнаты.
+    Kick = 4,
+    Warn = 5,
+    /// `duration_s` 0 — бессрочно (только администратор); `devices` — и по устройствам.
+    Ban = 6,
+    Unban = 7,
+    /// Запретить / разрешить демонстрацию экрана.
+    NoScreen = 8,
+    AllowScreen = 9,
+    /// Назначить роль `role` ("member" | "moderator" | "admin").
+    SetRole = 10,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Moderate {
+    #[prost(enumeration = "ModAction", tag = "1")]
+    pub action: i32,
+    #[prost(int64, tag = "2")]
+    pub target_account: i64,
+    #[prost(string, tag = "3")]
+    pub reason: String,
+    #[prost(int64, tag = "4")]
+    pub duration_s: i64,
+    #[prost(int64, tag = "5")]
+    pub room_id: i64,
+    #[prost(bool, tag = "6")]
+    pub devices: bool,
+    #[prost(string, tag = "7")]
+    pub role: String,
+}
+
+/// Пострадавшему: что с ним сделали (без автора — 01-requirements A-9).
+#[derive(Clone, PartialEq, Message)]
+pub struct ModerationNotice {
+    #[prost(enumeration = "ModAction", tag = "1")]
+    pub action: i32,
+    #[prost(string, tag = "2")]
+    pub reason: String,
+    /// Срок (unix-время), 0 — бессрочно или неприменимо.
+    #[prost(int64, tag = "3")]
+    pub until: i64,
+    #[prost(int64, tag = "4")]
+    pub room_id: i64,
+}
+
 #[derive(Clone, PartialEq, Message)]
 pub struct RoomMessageDeleted {
     #[prost(int64, tag = "1")]
@@ -460,7 +518,10 @@ pub struct MediaSlot {
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Event {
-    #[prost(oneof = "event::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12")]
+    #[prost(
+        oneof = "event::Kind",
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13"
+    )]
     pub kind: Option<event::Kind>,
 }
 
@@ -496,6 +557,8 @@ pub mod event {
         RoomMessageDeleted(RoomMessageDeleted),
         #[prost(message, tag = "12")]
         RoomSignal(RoomSignal),
+        #[prost(message, tag = "13")]
+        ModerationNotice(ModerationNotice),
     }
 }
 
@@ -811,6 +874,10 @@ mod tests {
             C::DeleteRoomMessage(MessageRef::default()),
             C::RoomHistory(RoomHistory::default()),
             C::RoomSignal(RoomSignal::default()),
+            C::Moderate(Moderate {
+                action: ModAction::Ban as i32,
+                ..Default::default()
+            }),
         ];
         for b in clients {
             let m = ClientMsg::new(1, b);
@@ -850,6 +917,7 @@ mod tests {
             event::Kind::RoomMessage(RoomMessage::default()),
             event::Kind::RoomMessageDeleted(RoomMessageDeleted::default()),
             event::Kind::RoomSignal(RoomSignal::default()),
+            event::Kind::ModerationNotice(ModerationNotice::default()),
         ];
         for k in kinds {
             let m = ServerMsg::event(k);

@@ -40,6 +40,24 @@ pub enum Request {
         username: Option<String>,
         limit: u32,
     },
+    /// Роль: member | moderator | admin | owner (владельца назначают только здесь).
+    UserRole {
+        username: String,
+        role: String,
+    },
+    /// Бан; `duration_s` не задан — бессрочно; `devices` — и по устройствам.
+    UserBan {
+        username: String,
+        duration_s: Option<i64>,
+        devices: bool,
+        reason: String,
+    },
+    UserUnban {
+        username: String,
+    },
+    UserSanctions {
+        username: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +154,62 @@ pub async fn handle(ctx: &AdminCtx, req: Request) -> Response {
         }
         Request::UserUnbindTelegram { username } => {
             ctx.auth.admin_unbind_telegram(&username, ACTOR).await.map(|ok| json!({ "unbound": ok })).map_err(|e| e.to_string())
+        }
+        Request::UserRole { username, role } => {
+            let md = ctx.gateway.moderation();
+            let role = match role.as_str() {
+                "member" => Some(crate::rooms::Role::Member),
+                "moderator" => Some(crate::rooms::Role::Moderator),
+                "admin" => Some(crate::rooms::Role::Admin),
+                "owner" => Some(crate::rooms::Role::Owner),
+                _ => None,
+            };
+            match (role, md.account_by_name(&username).await) {
+                (None, _) => Err("роль: member, moderator, admin или owner".to_string()),
+                (_, Err(e)) => Err(e.to_string()),
+                (Some(role), Ok(id)) => md
+                    .set_role(None, id, role)
+                    .await
+                    .map(|_| json!({ "username": username, "role": role.as_str() }))
+                    .map_err(|e| e.to_string()),
+            }
+        }
+        Request::UserBan { username, duration_s, devices, reason } => {
+            let md = ctx.gateway.moderation();
+            match md.account_by_name(&username).await {
+                Err(e) => Err(e.to_string()),
+                Ok(id) => match md.ban(None, id, duration_s, devices, &reason).await {
+                    Ok(until) => {
+                        ctx.gateway.disconnect_banned(id, until, &reason);
+                        Ok(json!({ "banned": username, "until": until, "devices": devices }))
+                    }
+                    Err(e) => Err(e.to_string()),
+                },
+            }
+        }
+        Request::UserUnban { username } => {
+            let md = ctx.gateway.moderation();
+            match md.account_by_name(&username).await {
+                Err(e) => Err(e.to_string()),
+                Ok(id) => md.unban(None, id).await.map(|ok| json!({ "unbanned": ok })).map_err(|e| e.to_string()),
+            }
+        }
+        Request::UserSanctions { username } => {
+            let md = ctx.gateway.moderation();
+            match md.account_by_name(&username).await {
+                Err(e) => Err(e.to_string()),
+                Ok(id) => md
+                    .list(id, false)
+                    .await
+                    .map(|v| {
+                        Value::Array(
+                            v.into_iter()
+                                .map(|s| json!({ "id": s.id, "kind": s.kind, "reason": s.reason, "created_at": s.created_at, "expires_at": s.expires_at }))
+                                .collect(),
+                        )
+                    })
+                    .map_err(|e| e.to_string()),
+            }
         }
         Request::UserApprove { username } => ctx.auth.admin_approve(&username, ACTOR).await.map(|ok| json!({ "approved": ok })).map_err(|e| e.to_string()),
         Request::DeviceUnbind { id } => ctx.auth.admin_unbind_device(id, ACTOR).await.map(|ok| json!({ "unbound": ok })).map_err(|e| e.to_string()),

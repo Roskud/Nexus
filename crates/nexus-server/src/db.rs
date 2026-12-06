@@ -137,6 +137,40 @@ pub const MIGRATIONS: &[&str] = &[
     ALTER TABLE rooms ADD COLUMN position INTEGER NOT NULL DEFAULT 0;    -- порядок внутри раздела и разделов между собой
     ALTER TABLE rooms ADD COLUMN max_members INTEGER NOT NULL DEFAULT 0; -- 0 — без лимита
     "#,
+    // v5: модерация (этап 6b) — баны, mute, предупреждения, запрет демонстрации.
+    r#"
+    CREATE TABLE sanctions (
+        id          INTEGER PRIMARY KEY,
+        -- При удалении аккаунта санкция остаётся (бан по устройствам продолжает действовать).
+        account_id  INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+        kind        TEXT NOT NULL,              -- 'ban' | 'mute' | 'warn' | 'noscreen'
+        device_ban  INTEGER NOT NULL DEFAULT 0, -- бан также по устройствам и оборудованию аккаунта
+        reason      TEXT NOT NULL DEFAULT '',
+        issued_by   INTEGER,                    -- NULL — nexus-admin (по SSH)
+        created_at  INTEGER NOT NULL,
+        expires_at  INTEGER,                    -- NULL — бессрочно
+        revoked_at  INTEGER
+    );
+    CREATE INDEX sanctions_by_account ON sanctions(account_id, kind);
+    -- Ключи устройств и HMAC оборудования забаненного аккаунта: не дают войти и зарегистрироваться
+    -- с этого компьютера, пока бан действует (в том числе после удаления аккаунта).
+    -- Номера аккаунтов и устройств не переиспользуются после удаления (иначе новый пользователь
+    -- унаследовал бы чужие записи журнала, сообщения чата и т. п.): запоминаем наибольший удалённый.
+    CREATE TABLE id_floor (t TEXT PRIMARY KEY, v INTEGER NOT NULL);
+    CREATE TRIGGER accounts_id_floor AFTER DELETE ON accounts BEGIN
+        INSERT INTO id_floor(t, v) VALUES ('accounts', old.id)
+        ON CONFLICT(t) DO UPDATE SET v = max(v, excluded.v);
+    END;
+    CREATE TRIGGER devices_id_floor AFTER DELETE ON devices BEGIN
+        INSERT INTO id_floor(t, v) VALUES ('devices', old.id)
+        ON CONFLICT(t) DO UPDATE SET v = max(v, excluded.v);
+    END;
+    CREATE TABLE banned_hardware (
+        value       BLOB PRIMARY KEY,
+        sanction_id INTEGER NOT NULL,
+        expires_at  INTEGER
+    );
+    "#,
 ];
 
 fn configure(conn: &Connection) -> rusqlite::Result<()> {
@@ -148,6 +182,10 @@ fn configure(conn: &Connection) -> rusqlite::Result<()> {
          PRAGMA cache_size = -8000;",
     )
 }
+
+/// Следующий номер для `accounts` или `devices` (без переиспользования удалённых), для INSERT.
+pub const NEXT_ACCOUNT_ID: &str = "(SELECT max(coalesce((SELECT max(id) FROM accounts), 0), coalesce((SELECT v FROM id_floor WHERE t = 'accounts'), 0)) + 1)";
+pub const NEXT_DEVICE_ID: &str = "(SELECT max(coalesce((SELECT max(id) FROM devices), 0), coalesce((SELECT v FROM id_floor WHERE t = 'devices'), 0)) + 1)";
 
 pub fn migrate(conn: &mut Connection) -> rusqlite::Result<u32> {
     migrate_with(conn, MIGRATIONS)

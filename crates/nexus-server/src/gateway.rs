@@ -25,7 +25,10 @@ use crate::auth::{AuthError, AuthService, Authed, Clock, DeviceInfo, KeyAlg};
 use crate::chat::{ChatError, RoomChat};
 use crate::hub::Hub;
 use crate::mls_ds::{Ds, DsError};
+use crate::moderation::{Action, ModError, Moderation};
+use crate::rooms::Role;
 use crate::rooms::{RoomError, RoomService};
+use nexus_proto::ModAction;
 use nexus_proto::event::Kind as Ev;
 use nexus_sfu::{SfuError, SfuEvent, SfuHandle};
 use tokio::sync::mpsc;
@@ -78,6 +81,9 @@ pub struct Gateway {
     sfu: std::sync::OnceLock<SfuHandle>,
     /// Чат комнат (отдельная БД, 24 ч).
     chat: std::sync::OnceLock<Arc<RoomChat>>,
+    moderation: Arc<Moderation>,
+    /// Последняя проверка истёкших mute (unix-время).
+    mute_check: Mutex<i64>,
 }
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -147,6 +153,8 @@ impl Gateway {
             ds: Mutex::new(Ds::default()),
             sfu: std::sync::OnceLock::new(),
             chat: std::sync::OnceLock::new(),
+            moderation: Arc::new(Moderation::new(auth.db().clone(), clock.clone())),
+            mute_check: Mutex::new(clock.now()),
             started: std::time::Instant::now(),
             auth,
             clock,
@@ -189,10 +197,17 @@ impl Gateway {
             let gw = Arc::downgrade(&self);
             tokio::spawn(async move {
                 let mut t = tokio::time::interval(Duration::from_secs(1));
+                let mut n = 0u64;
                 loop {
                     t.tick().await;
                     match gw.upgrade() {
-                        Some(gw) => gw.ds_tick(),
+                        Some(gw) => {
+                            gw.ds_tick();
+                            n += 1;
+                            if n.is_multiple_of(5) {
+                                gw.expire_mutes().await;
+                            }
+                        }
                         None => break,
                     }
                 }
@@ -334,6 +349,50 @@ impl Gateway {
         self.started.elapsed().as_millis() as u64
     }
 
+    /// Устройство вошло в комнату (само или его переместили): MLS, SFU, события участникам.
+    async fn entered(&self, a: Authed, room_id: i64, prev: Option<i64>) -> Result<(), AuthError> {
+        let key = self.auth.device_key(a.device_id).await?;
+        let now = self.now_ms();
+        let outs = {
+            let mut ds = self.ds.lock().unwrap();
+            let mut o = prev
+                .map(|old| ds.leave(old, a.device_id, now))
+                .unwrap_or_default();
+            o.extend(ds.join(room_id, a.device_id, key, now));
+            o
+        };
+        let me = nexus_proto::MemberEvent {
+            room_id,
+            account_id: a.account_id,
+            device_id: a.device_id,
+        };
+        if let Some(old) = prev {
+            let left = ServerMsg::event(Ev::MemberLeft(nexus_proto::MemberEvent {
+                room_id: old,
+                ..me.clone()
+            }));
+            self.hub
+                .send_many(self.rooms.members(old).into_iter().map(|(d, _)| d), &left);
+        }
+        let joined = ServerMsg::event(Ev::MemberJoined(me));
+        self.hub.send_many(
+            self.rooms
+                .members(room_id)
+                .into_iter()
+                .map(|(d, _)| d)
+                .filter(|&d| d != a.device_id),
+            &joined,
+        );
+        if prev.is_some()
+            && let Some(sfu) = self.sfu()
+        {
+            let _ = sfu.move_to(a.device_id, room_id);
+        }
+        // События MLS — после MemberJoined, порядок по одному соединению сохраняется.
+        self.dispatch(outs);
+        Ok(())
+    }
+
     /// Разослать события Delivery Service.
     fn dispatch(&self, outs: Vec<crate::mls_ds::Out>) {
         for (device, kind) in outs {
@@ -347,6 +406,43 @@ impl Gateway {
     pub fn ds_tick(&self) {
         let outs = self.ds.lock().unwrap().tick(self.now_ms());
         self.dispatch(outs);
+    }
+
+    pub fn moderation(&self) -> &Arc<Moderation> {
+        &self.moderation
+    }
+
+    /// Снять в SFU mute, срок которых истёк (вызывается раз в несколько секунд).
+    pub async fn expire_mutes(&self) {
+        let now = self.clock.now();
+        let since = std::mem::replace(&mut *self.mute_check.lock().unwrap(), now);
+        let Ok(accounts) = self.moderation.mutes_expired_between(since, now).await else {
+            return;
+        };
+        for acc in accounts {
+            if matches!(self.moderation.muted(acc).await, Ok(None)) {
+                self.apply_mute(acc, false);
+                self.notice(acc, ModAction::Unmute, String::new(), 0, 0);
+            }
+        }
+    }
+
+    fn apply_mute(&self, account: i64, muted: bool) {
+        if let Some(sfu) = self.sfu() {
+            for (d, _) in self.rooms.devices_of(account) {
+                let _ = sfu.mute(d, muted);
+            }
+        }
+    }
+
+    fn notice(&self, account: i64, action: ModAction, reason: String, until: i64, room_id: i64) {
+        let ev = ServerMsg::event(Ev::ModerationNotice(nexus_proto::ModerationNotice {
+            action: action as i32,
+            reason,
+            until,
+            room_id,
+        }));
+        self.hub.send_many(self.hub.devices_of(account), &ev);
     }
 
     fn leave_room(&self, a: Authed) {
@@ -402,7 +498,12 @@ impl Gateway {
                         None => std::future::pending().await,
                     }
                 } => {
+                    // Бан или отзыв сессии: сообщить и закрыть соединение.
+                    let close = matches!(&ev.body, Some(nexus_proto::server_msg::Body::Error(e)) if e.code == "banned");
                     tx.send(bin(ev)).await.map_err(|e| e.to_string())?;
+                    if close {
+                        return Ok(());
+                    }
                     continue;
                 }
             };
@@ -477,6 +578,7 @@ impl Gateway {
                 | C::DeleteRoomMessage(_)
                 | C::RoomHistory(_)
                 | C::RoomSignal(_)
+                | C::Moderate(_)
         ) {
             return self.handle_room(id, body, st).await;
         }
@@ -512,7 +614,8 @@ impl Gateway {
             | C::EditRoomMessage(_)
             | C::DeleteRoomMessage(_)
             | C::RoomHistory(_)
-            | C::RoomSignal(_) => unreachable!("room messages are handled by handle_room"),
+            | C::RoomSignal(_)
+            | C::Moderate(_) => unreachable!("room messages are handled by handle_room"),
             C::RegisterStart(r) => self
                 .auth
                 .start_registration(&r.username, &r.password, ip)
@@ -733,53 +836,10 @@ impl Gateway {
             C::JoinRoom(m) => {
                 let pw = (!m.password.is_empty()).then_some(m.password.as_str());
                 match self.rooms.join(a, m.room_id, pw).await {
-                    Ok(prev) => {
-                        let key = match self.auth.device_key(a.device_id).await {
-                            Ok(k) => k,
-                            Err(e) => return error_reply(id, e),
-                        };
-                        let now = self.now_ms();
-                        let outs = {
-                            let mut ds = self.ds.lock().unwrap();
-                            let mut o = prev
-                                .map(|old| ds.leave(old, a.device_id, now))
-                                .unwrap_or_default();
-                            o.extend(ds.join(m.room_id, a.device_id, key, now));
-                            o
-                        };
-                        let me = nexus_proto::MemberEvent {
-                            room_id: m.room_id,
-                            account_id: a.account_id,
-                            device_id: a.device_id,
-                        };
-                        if let Some(old) = prev {
-                            let left = ServerMsg::event(Ev::MemberLeft(nexus_proto::MemberEvent {
-                                room_id: old,
-                                ..me.clone()
-                            }));
-                            self.hub.send_many(
-                                self.rooms.members(old).into_iter().map(|(d, _)| d),
-                                &left,
-                            );
-                        }
-                        let joined = ServerMsg::event(Ev::MemberJoined(me));
-                        self.hub.send_many(
-                            self.rooms
-                                .members(m.room_id)
-                                .into_iter()
-                                .map(|(d, _)| d)
-                                .filter(|&d| d != a.device_id),
-                            &joined,
-                        );
-                        if prev.is_some()
-                            && let Some(sfu) = self.sfu()
-                        {
-                            let _ = sfu.move_to(a.device_id, m.room_id);
-                        }
-                        // События MLS — после MemberJoined, порядок по одному соединению сохраняется.
-                        self.dispatch(outs);
-                        Ok(S::Ok(Empty {}))
-                    }
+                    Ok(prev) => match self.entered(a, m.room_id, prev).await {
+                        Ok(()) => Ok(S::Ok(Empty {})),
+                        Err(e) => return error_reply(id, e),
+                    },
                     Err(e) => Err(e),
                 }
             }
@@ -863,6 +923,7 @@ impl Gateway {
             | C::EditRoomMessage(_)
             | C::DeleteRoomMessage(_)
             | C::RoomHistory(_) => return self.handle_chat(id, a, body).await,
+            C::Moderate(m) => return self.handle_moderate(id, a, m).await,
             C::RoomSignal(m) => {
                 if self.rooms.room_of(a.device_id) != Some(m.room_id) {
                     return ServerMsg::error(id, "not_in_room", "вы не в этой комнате", 0);
@@ -916,7 +977,12 @@ impl Gateway {
                     return ServerMsg::error(id, "media_bad_offer", "слишком большое SDP", 0);
                 }
                 return match sfu.join(a.device_id, room, o.sdp).await {
-                    Ok(sdp) => ServerMsg::new(id, S::MediaAnswer(nexus_proto::Sdp { sdp })),
+                    Ok(sdp) => {
+                        if matches!(self.moderation.muted(a.account_id).await, Ok(Some(_))) {
+                            let _ = sfu.mute(a.device_id, true);
+                        }
+                        ServerMsg::new(id, S::MediaAnswer(nexus_proto::Sdp { sdp }))
+                    }
                     Err(SfuError::BadOffer(e)) => {
                         ServerMsg::error(id, "media_bad_offer", format!("неверное SDP: {e}"), 0)
                     }
@@ -1125,6 +1191,142 @@ impl Gateway {
     }
 }
 
+impl Gateway {
+    async fn handle_moderate(&self, id: u64, a: Authed, m: nexus_proto::Moderate) -> ServerMsg {
+        let me = Some(a.account_id);
+        let target = m.target_account;
+        let duration = (m.duration_s > 0).then_some(m.duration_s);
+        let md = &self.moderation;
+        let action = ModAction::try_from(m.action).unwrap_or(ModAction::Unspecified);
+        let r: Result<(), ModError> = async {
+            match action {
+                ModAction::Mute => {
+                    let until = md.mute(me, target, duration, &m.reason).await?;
+                    self.apply_mute(target, true);
+                    self.notice(target, action, m.reason, until.unwrap_or(0), 0);
+                }
+                ModAction::Unmute => {
+                    md.unmute(me, target).await?;
+                    self.apply_mute(target, false);
+                    self.notice(target, action, String::new(), 0, 0);
+                }
+                ModAction::Move => {
+                    md.check(me, target, Action::Move).await?;
+                    let devices = self.rooms.devices_of(target);
+                    if devices.is_empty() {
+                        return Err(ModError::NotFound);
+                    }
+                    for (d, _) in devices {
+                        let who = Authed {
+                            account_id: target,
+                            device_id: d,
+                        };
+                        match self.rooms.force_join(who, m.room_id).await {
+                            Ok(prev) => {
+                                if self.entered(who, m.room_id, prev).await.is_err() {
+                                    tracing::warn!("move: device {d} state update failed");
+                                }
+                            }
+                            Err(RoomError::NotFound) => return Err(ModError::NotFound),
+                            Err(e) => {
+                                tracing::warn!("move: {e}");
+                                return Err(ModError::NotFound);
+                            }
+                        }
+                    }
+                    md.log_action(
+                        a.account_id,
+                        target,
+                        "mod.move",
+                        format!("room:{}", m.room_id),
+                    )
+                    .await?;
+                    self.notice(target, action, m.reason, 0, m.room_id);
+                }
+                ModAction::Kick => {
+                    md.check(me, target, Action::Kick).await?;
+                    let devices = self.rooms.devices_of(target);
+                    if devices.is_empty() {
+                        return Err(ModError::NotFound);
+                    }
+                    let room = devices[0].1;
+                    for (d, _) in devices {
+                        self.leave_room(Authed {
+                            account_id: target,
+                            device_id: d,
+                        });
+                    }
+                    md.log_action(a.account_id, target, "mod.kick", format!("room:{room}"))
+                        .await?;
+                    self.notice(target, action, m.reason, 0, room);
+                }
+                ModAction::Warn => {
+                    md.warn(me, target, &m.reason).await?;
+                    self.notice(target, action, m.reason, 0, 0);
+                }
+                ModAction::Ban => {
+                    let until = md.ban(me, target, duration, m.devices, &m.reason).await?;
+                    self.disconnect_banned(target, until, &m.reason);
+                }
+                ModAction::Unban => {
+                    md.unban(me, target).await?;
+                }
+                ModAction::NoScreen | ModAction::AllowScreen => {
+                    md.set_noscreen(me, target, action == ModAction::NoScreen)
+                        .await?;
+                    self.notice(target, action, m.reason, 0, 0);
+                }
+                ModAction::SetRole => {
+                    let role = match m.role.as_str() {
+                        "member" => Role::Member,
+                        "moderator" => Role::Moderator,
+                        "admin" => Role::Admin,
+                        _ => return Err(ModError::Forbidden),
+                    };
+                    md.set_role(me, target, role).await?;
+                    self.hub
+                        .broadcast(&ServerMsg::event(Ev::RoomsChanged(Empty {})));
+                }
+                ModAction::Unspecified => return Err(ModError::Forbidden),
+            }
+            Ok(())
+        }
+        .await;
+        match r {
+            Ok(()) => ServerMsg::new(id, S::Ok(Empty {})),
+            Err(e) => {
+                let code = match &e {
+                    ModError::Forbidden => "forbidden",
+                    ModError::NotFound => "not_found",
+                    ModError::TooLong => "ban_too_long",
+                    ModError::BadReason => "bad_reason",
+                    ModError::Db(err) => {
+                        tracing::error!("moderation db: {err}");
+                        "internal"
+                    }
+                };
+                ServerMsg::error(id, code, e.to_string(), 0)
+            }
+        }
+    }
+
+    /// Забаненный выходит из комнат и отключается со всех устройств.
+    pub fn disconnect_banned(&self, account: i64, until: Option<i64>, reason: &str) {
+        for (d, _) in self.rooms.devices_of(account) {
+            self.leave_room(Authed {
+                account_id: account,
+                device_id: d,
+            });
+        }
+        let err = AuthError::Banned {
+            until,
+            reason: reason.to_string(),
+        };
+        let msg = ServerMsg::error(0, "banned", err.to_string(), 0);
+        self.hub.send_many(self.hub.devices_of(account), &msg);
+    }
+}
+
 fn unauth(id: u64) -> ServerMsg {
     ServerMsg::error(id, "unauthenticated", "нужен вход", 0)
 }
@@ -1188,6 +1390,7 @@ fn error_reply(id: u64, e: AuthError) -> ServerMsg {
         AuthError::AlreadyTrusted => ("device_already_trusted", 0),
         AuthError::LinkNotFound => ("link_not_found", 0),
         AuthError::BadCertificate => ("bad_certificate", 0),
+        AuthError::Banned { .. } => ("banned", 0),
         AuthError::Db(err) => {
             tracing::error!("db error: {err}");
             ("internal", 0)
