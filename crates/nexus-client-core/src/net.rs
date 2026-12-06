@@ -105,6 +105,8 @@ impl ServerCertVerifier for PinnedVerifier {
 pub struct Connection {
     ws: WebSocketStream<TlsStream<TcpStream>>,
     next_id: u64,
+    /// События сервера (request_id = 0), пришедшие во время ожидания ответа на запрос.
+    events: std::collections::VecDeque<ServerMsg>,
 }
 
 pub async fn connect(server: &ServerPin) -> Result<Connection, NetError> {
@@ -131,7 +133,11 @@ pub async fn connect(server: &ServerPin) -> Result<Connection, NetError> {
     let (ws, _) = tokio_tungstenite::client_async_with_config(url, tls, Some(ws_cfg))
         .await
         .map_err(|e| NetError::Ws(e.to_string()))?;
-    Ok(Connection { ws, next_id: 1 })
+    Ok(Connection {
+        ws,
+        next_id: 1,
+        events: Default::default(),
+    })
 }
 
 impl Connection {
@@ -153,10 +159,28 @@ impl Connection {
             .await?;
         loop {
             let m = self.recv().await?;
+            // request_id = 0: либо ошибка без запроса (например, превышен лимит), либо событие.
+            if m.request_id == 0 && !matches!(m.body, Some(server_msg::Body::Error(_))) {
+                self.events.push_back(m);
+                continue;
+            }
             if m.request_id == id || m.request_id == 0 {
                 return m
                     .body
                     .ok_or_else(|| NetError::Protocol("empty reply".into()));
+            }
+        }
+    }
+
+    /// Следующее событие сервера (сначала накопленные во время запросов).
+    pub async fn next_event(&mut self) -> Result<nexus_proto::event::Kind, NetError> {
+        loop {
+            let m = match self.events.pop_front() {
+                Some(m) => m,
+                None => self.recv().await?,
+            };
+            if let Some(server_msg::Body::Event(nexus_proto::Event { kind: Some(k) })) = m.body {
+                return Ok(k);
             }
         }
     }

@@ -49,7 +49,7 @@ async fn start(limits: GatewayLimits) -> Server {
     assert_eq!(pin, g.spki_sha256);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let gw = Gateway::new(auth.clone(), clock, limits);
+    let gw = Gateway::with_defaults(auth.clone(), clock, limits);
     tokio::spawn(gw.serve(listener, acceptor));
     Server {
         pin: ServerPin {
@@ -485,4 +485,100 @@ async fn device_linking_over_network() {
             .verify(&keys.account_public())
             .unwrap();
     }
+}
+
+/// Комнаты по сети: создание, вход/выход, события участникам, удаление.
+#[tokio::test]
+async fn rooms_and_events_over_network() {
+    use nexus_proto::{CreateRoom, JoinRoom, RoomRef, event::Kind as Ev};
+    let s = start(GatewayLimits::default()).await;
+    let (ka, kb) = (key(), key());
+    let ta = register(&s, "anna", 11, &ka).await;
+    let tb = register(&s, "boris", 12, &kb).await;
+    let (mut a, ra) = resume(&s, &ta, &ka).await;
+    let (mut b, rb) = resume(&s, &tb, &kb).await;
+    let (S::Authenticated(ida), S::Authenticated(idb)) = (ra, rb) else {
+        panic!()
+    };
+    let ev = async |c: &mut nexus_client_core::net::Connection| {
+        tokio::time::timeout(Duration::from_secs(5), c.next_event())
+            .await
+            .expect("event timeout")
+            .unwrap()
+    };
+
+    let S::RoomCreated(RoomRef { room_id }) = a
+        .request(C::CreateRoom(CreateRoom {
+            name: "🎮 Общение".into(),
+            private: false,
+            password: String::new(),
+            persistent: false,
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    // Создание комнаты видят все в сети.
+    assert!(matches!(ev(&mut b).await, Ev::RoomsChanged(_)));
+    assert!(matches!(ev(&mut a).await, Ev::RoomsChanged(_)));
+    // Обычный пользователь не может создать постоянную комнату.
+    let r = b
+        .request(C::CreateRoom(CreateRoom {
+            name: "x".into(),
+            private: false,
+            password: String::new(),
+            persistent: true,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(err_code(&r), "room_persistent_forbidden");
+
+    let join = |id| {
+        C::JoinRoom(JoinRoom {
+            room_id: id,
+            password: String::new(),
+        })
+    };
+    assert!(matches!(a.request(join(room_id)).await.unwrap(), S::Ok(_)));
+    assert!(matches!(b.request(join(room_id)).await.unwrap(), S::Ok(_)));
+    let Ev::MemberJoined(m) = ev(&mut a).await else {
+        panic!()
+    };
+    assert_eq!(
+        (m.room_id, m.account_id, m.device_id),
+        (room_id, idb.account_id, idb.device_id)
+    );
+    let S::Rooms(list) = b.request(C::ListRooms(Empty {})).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(list.rooms.len(), 1);
+    assert_eq!(list.rooms[0].members.len(), 2);
+    assert_eq!(list.rooms[0].owner_id, ida.account_id);
+
+    // Обрыв соединения = выход из комнаты.
+    drop(b);
+    let Ev::MemberLeft(m) = ev(&mut a).await else {
+        panic!()
+    };
+    assert_eq!(m.account_id, idb.account_id);
+    assert_eq!(
+        err_code(&a.request(join(room_id + 100)).await.unwrap()),
+        "room_not_found"
+    );
+
+    // Удаление: находящиеся в комнате получают RoomDeleted.
+    assert!(matches!(
+        a.request(C::DeleteRoom(RoomRef { room_id })).await.unwrap(),
+        S::Ok(_)
+    ));
+    let mut deleted = false;
+    for _ in 0..3 {
+        if let Ev::RoomDeleted(r) = ev(&mut a).await {
+            assert_eq!(r.room_id, room_id);
+            deleted = true;
+            break;
+        }
+    }
+    assert!(deleted);
 }

@@ -8,6 +8,7 @@ pub mod auth;
 pub mod config;
 pub mod db;
 pub mod gateway;
+pub mod hub;
 pub mod metrics;
 pub mod rooms;
 pub mod systemd;

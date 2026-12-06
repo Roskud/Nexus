@@ -215,7 +215,7 @@ async fn bot_threads_reply_and_deliver_new_device_notice() {
 async fn admin_socket_commands() {
     let dir = tempfile::tempdir().unwrap();
     let auth = svc(&dir, Arc::new(DeferredNotifier::default()));
-    let gw = Gateway::new(
+    let gw = Gateway::with_defaults(
         auth.clone(),
         Arc::new(SystemClock),
         GatewayLimits::default(),

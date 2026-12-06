@@ -22,6 +22,10 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::auth::{AuthError, AuthService, Authed, Clock, DeviceInfo, KeyAlg};
+use crate::hub::Hub;
+use crate::rooms::{RoomError, RoomService};
+use nexus_proto::event::Kind as Ev;
+use tokio::sync::mpsc;
 
 #[derive(Clone, Debug)]
 pub struct GatewayLimits {
@@ -62,6 +66,8 @@ pub struct Gateway {
     clock: Arc<dyn Clock>,
     limits: GatewayLimits,
     conns: Mutex<HashMap<IpAddr, u32>>,
+    rooms: Arc<RoomService>,
+    hub: Arc<Hub>,
 }
 
 /// Снимает счётчик подключения при любом завершении задачи.
@@ -103,6 +109,8 @@ impl Bucket {
 
 #[derive(Default)]
 struct ConnState {
+    /// Очередь событий сервера для этого подключения (после входа по сессии).
+    events: Option<(mpsc::Sender<ServerMsg>, mpsc::Receiver<ServerMsg>, i64)>,
     hello: bool,
     authed: Option<Authed>,
     token: Option<String>,
@@ -111,13 +119,43 @@ struct ConnState {
 }
 
 impl Gateway {
-    pub fn new(auth: Arc<AuthService>, clock: Arc<dyn Clock>, limits: GatewayLimits) -> Arc<Self> {
+    pub fn new(
+        auth: Arc<AuthService>,
+        rooms: Arc<RoomService>,
+        hub: Arc<Hub>,
+        clock: Arc<dyn Clock>,
+        limits: GatewayLimits,
+    ) -> Arc<Self> {
         Arc::new(Self {
             auth,
             clock,
             limits,
             conns: Mutex::new(HashMap::new()),
+            rooms,
+            hub,
         })
+    }
+
+    /// Шлюз со своими службой комнат и концентратором событий поверх той же БД (main и тесты).
+    pub fn with_defaults(
+        auth: Arc<AuthService>,
+        clock: Arc<dyn Clock>,
+        limits: GatewayLimits,
+    ) -> Arc<Self> {
+        let rooms = Arc::new(RoomService::new(
+            auth.db().clone(),
+            auth.hasher(),
+            clock.clone(),
+        ));
+        Self::new(auth, rooms, Arc::new(Hub::new()), clock, limits)
+    }
+
+    pub fn rooms(&self) -> &Arc<RoomService> {
+        &self.rooms
+    }
+
+    pub fn hub(&self) -> &Arc<Hub> {
+        &self.hub
     }
 
     pub fn active_connections(&self) -> u32 {
@@ -188,15 +226,72 @@ impl Gateway {
         .map_err(|e| e.to_string())?;
         let (mut tx, mut rx) = ws.split();
         let mut st = ConnState::default();
+        let r = self.conn_loop(&mut tx, &mut rx, &mut st, peer).await;
+        self.disconnected(&mut st);
+        r
+    }
+
+    /// Устройство отключилось: снять очередь событий, выйти из комнаты, сообщить остальным.
+    fn disconnected(&self, st: &mut ConnState) {
+        if let Some((sender, _, device)) = st.events.take() {
+            self.hub.unregister(device, &sender);
+            // Выходим из комнаты, только если у устройства нет другого (нового) подключения.
+            if !self.hub.is_online(device)
+                && let Some(a) = st.authed
+            {
+                self.leave_room(a);
+            }
+        }
+    }
+
+    fn leave_room(&self, a: Authed) {
+        if let Some(room) = self.rooms.leave(a.device_id) {
+            let ev = ServerMsg::event(Ev::MemberLeft(nexus_proto::MemberEvent {
+                room_id: room,
+                account_id: a.account_id,
+                device_id: a.device_id,
+            }));
+            self.hub
+                .send_many(self.rooms.members(room).into_iter().map(|(d, _)| d), &ev);
+        }
+    }
+
+    async fn conn_loop<S, R>(
+        &self,
+        tx: &mut S,
+        rx: &mut R,
+        st: &mut ConnState,
+        peer: SocketAddr,
+    ) -> Result<(), String>
+    where
+        S: futures_util::Sink<Message> + Unpin,
+        S::Error: std::fmt::Display,
+        R: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+            + Unpin,
+    {
         let mut bucket = Bucket {
             tokens: self.limits.msgs_burst,
             last: Instant::now(),
         };
         let mut violations = 0u32;
         loop {
-            let next = tokio::time::timeout(self.limits.idle_timeout, rx.next())
-                .await
-                .map_err(|_| "idle timeout")?;
+            // Подписка на события после успешного входа по сессии.
+            if let (Some(a), None) = (st.authed, &st.events) {
+                let (s, r) = self.hub.register(a.device_id);
+                st.events = Some((s, r, a.device_id));
+            }
+            let next = tokio::select! {
+                n = tokio::time::timeout(self.limits.idle_timeout, rx.next()) => n.map_err(|_| "idle timeout")?,
+                Some(ev) = async {
+                    match st.events.as_mut() {
+                        Some((_, r, _)) => r.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    tx.send(bin(ev)).await.map_err(|e| e.to_string())?;
+                    continue;
+                }
+            };
             let Some(frame) = next else { return Ok(()) };
             let frame = frame.map_err(|e| e.to_string())?;
             let data = match frame {
@@ -223,7 +318,7 @@ impl Gateway {
                 continue;
             }
             let reply = match ClientMsg::decode(data.as_ref()) {
-                Ok(m) => self.handle(m, &mut st, peer.ip()).await,
+                Ok(m) => self.handle(m, st, peer.ip()).await,
                 Err(_) => {
                     st.close = true;
                     ServerMsg::error(0, "bad_request", "некорректное сообщение", 0)
@@ -251,6 +346,18 @@ impl Gateway {
                 0,
             );
         }
+        if matches!(
+            body,
+            C::CreateRoom(_)
+                | C::ListRooms(_)
+                | C::JoinRoom(_)
+                | C::LeaveRoom(_)
+                | C::UpdateRoom(_)
+                | C::TransferRoom(_)
+                | C::DeleteRoom(_)
+        ) {
+            return self.handle_room(id, body, st).await;
+        }
         let r: Result<S, AuthError> = match body {
             C::Hello(h) => {
                 if h.protocol_version != PROTOCOL_VERSION {
@@ -269,6 +376,13 @@ impl Gateway {
                 }))
             }
             C::Ping(_) => Ok(S::Pong(Empty {})),
+            C::CreateRoom(_)
+            | C::ListRooms(_)
+            | C::JoinRoom(_)
+            | C::LeaveRoom(_)
+            | C::UpdateRoom(_)
+            | C::TransferRoom(_)
+            | C::DeleteRoom(_) => unreachable!("room messages are handled by handle_room"),
             C::RegisterStart(r) => self
                 .auth
                 .start_registration(&r.username, &r.password, ip)
@@ -428,6 +542,144 @@ impl Gateway {
         match r {
             Ok(b) => ServerMsg::new(id, b),
             Err(e) => error_reply(id, e),
+        }
+    }
+}
+
+impl Gateway {
+    /// Комнаты: только для подтверждённых устройств (участие в E2EE-комнате требует сертификата).
+    async fn handle_room(&self, id: u64, body: C, st: &mut ConnState) -> ServerMsg {
+        let Some(a) = st.authed else {
+            return unauth(id);
+        };
+        match self.auth.device_trusted(a).await {
+            Ok(true) => {}
+            Ok(false) => return error_reply(id, AuthError::NotTrusted),
+            Err(e) => return error_reply(id, e),
+        }
+        let changed = || ServerMsg::event(Ev::RoomsChanged(Empty {}));
+        let r: Result<S, RoomError> = match body {
+            C::CreateRoom(m) => {
+                let pw = (!m.password.is_empty()).then_some(m.password.as_str());
+                let r = self
+                    .rooms
+                    .create(a, &m.name, m.private, pw, m.persistent)
+                    .await;
+                if r.is_ok() {
+                    self.hub.broadcast(&changed());
+                }
+                r.map(|room_id| S::RoomCreated(nexus_proto::RoomRef { room_id }))
+            }
+            C::ListRooms(_) => self.rooms.list(a).await.map(|v| {
+                S::Rooms(nexus_proto::Rooms {
+                    rooms: v
+                        .into_iter()
+                        .map(|r| nexus_proto::RoomInfo {
+                            id: r.id,
+                            name: r.name,
+                            private: r.private,
+                            persistent: r.persistent,
+                            details_hidden: r.owner_id.is_none(),
+                            owner_id: r.owner_id.unwrap_or(0),
+                            members: r.members.unwrap_or_default(),
+                        })
+                        .collect(),
+                })
+            }),
+            C::JoinRoom(m) => {
+                let pw = (!m.password.is_empty()).then_some(m.password.as_str());
+                match self.rooms.join(a, m.room_id, pw).await {
+                    Ok(prev) => {
+                        let me = nexus_proto::MemberEvent {
+                            room_id: m.room_id,
+                            account_id: a.account_id,
+                            device_id: a.device_id,
+                        };
+                        if let Some(old) = prev {
+                            let left = ServerMsg::event(Ev::MemberLeft(nexus_proto::MemberEvent {
+                                room_id: old,
+                                ..me.clone()
+                            }));
+                            self.hub.send_many(
+                                self.rooms.members(old).into_iter().map(|(d, _)| d),
+                                &left,
+                            );
+                        }
+                        let joined = ServerMsg::event(Ev::MemberJoined(me));
+                        self.hub.send_many(
+                            self.rooms
+                                .members(m.room_id)
+                                .into_iter()
+                                .map(|(d, _)| d)
+                                .filter(|&d| d != a.device_id),
+                            &joined,
+                        );
+                        Ok(S::Ok(Empty {}))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            C::LeaveRoom(_) => {
+                self.leave_room(a);
+                Ok(S::Ok(Empty {}))
+            }
+            C::UpdateRoom(m) => {
+                let r = self
+                    .rooms
+                    .update(
+                        a,
+                        m.room_id,
+                        m.name.as_deref(),
+                        m.private,
+                        m.password.as_deref(),
+                    )
+                    .await;
+                if r.is_ok() {
+                    self.hub.broadcast(&changed());
+                }
+                r.map(|_| S::Ok(Empty {}))
+            }
+            C::TransferRoom(m) => {
+                let r = self.rooms.transfer(a, m.room_id, m.new_owner_id).await;
+                if r.is_ok() {
+                    self.hub.broadcast(&changed());
+                }
+                r.map(|_| S::Ok(Empty {}))
+            }
+            C::DeleteRoom(m) => match self.rooms.delete(a, m.room_id).await {
+                Ok(evicted) => {
+                    self.hub.send_many(
+                        evicted,
+                        &ServerMsg::event(Ev::RoomDeleted(nexus_proto::RoomRef {
+                            room_id: m.room_id,
+                        })),
+                    );
+                    self.hub.broadcast(&changed());
+                    Ok(S::Ok(Empty {}))
+                }
+                Err(e) => Err(e),
+            },
+            _ => unreachable!("not a room message"),
+        };
+        match r {
+            Ok(b) => ServerMsg::new(id, b),
+            Err(e) => {
+                let code = match &e {
+                    RoomError::BadName => "room_bad_name",
+                    RoomError::BadPassword => "room_bad_password",
+                    RoomError::AlreadyOwnsRoom => "room_already_owned",
+                    RoomError::PersistentNotAllowed => "room_persistent_forbidden",
+                    RoomError::NotFound => "room_not_found",
+                    RoomError::Forbidden => "forbidden",
+                    RoomError::WrongPassword => "room_wrong_password",
+                    RoomError::TargetOwnsRoom => "room_target_owns_room",
+                    RoomError::Db(err) => {
+                        tracing::error!("db error: {err}");
+                        "internal"
+                    }
+                };
+                ServerMsg::error(id, code, e.to_string(), 0)
+            }
         }
     }
 }

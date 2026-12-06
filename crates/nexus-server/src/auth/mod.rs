@@ -750,6 +750,23 @@ impl AuthService {
             .await?)
     }
 
+    /// Подтверждено ли устройство для E2EE (есть действительный сертификат).
+    pub async fn device_trusted(&self, a: Authed) -> AuthResult<bool> {
+        let d = a.device_id;
+        Ok(self
+            .db
+            .read(move |c| {
+                Ok(
+                    c.query_row("SELECT trusted FROM devices WHERE id = ?1", [d], |r| {
+                        r.get(0)
+                    })
+                    .optional()?,
+                )
+            })
+            .await?
+            .unwrap_or(false))
+    }
+
     pub fn db(&self) -> &Db {
         &self.db
     }

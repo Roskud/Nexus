@@ -101,7 +101,8 @@ async fn run(cfg: Config) {
         notifier.clone(),
         pepper,
     ));
-    let gw = Gateway::new(auth.clone(), clock, GatewayLimits::from_config(&cfg.limits));
+    let gw = Gateway::with_defaults(auth.clone(), clock, GatewayLimits::from_config(&cfg.limits));
+    let rooms = gw.rooms().clone();
     tracing::info!(
         "listening on {} (TLS 1.3), server key pin sha256:{}",
         cfg.network.signaling_listen,
@@ -154,12 +155,18 @@ async fn run(cfg: Config) {
 
     let jobs = {
         let auth = auth.clone();
+        let rooms = rooms.clone();
         tokio::spawn(async move {
             let mut t = tokio::time::interval(Duration::from_secs(3600));
             loop {
                 t.tick().await;
                 if let Err(e) = auth.cleanup().await {
                     tracing::warn!("cleanup: {e}");
+                }
+                match rooms.cleanup().await {
+                    Ok(n) if n > 0 => tracing::info!("removed {n} inactive temporary rooms"),
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("room cleanup: {e}"),
                 }
             }
         })

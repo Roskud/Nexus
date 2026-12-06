@@ -26,7 +26,7 @@ pub struct ClientMsg {
     pub request_id: u64,
     #[prost(
         oneof = "client_msg::Body",
-        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27"
+        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34"
     )]
     pub body: Option<client_msg::Body>,
 }
@@ -74,6 +74,20 @@ pub mod client_msg {
         TakeLinkApproval(Empty),
         #[prost(message, tag = "27")]
         GetAccountCerts(AccountRef),
+        #[prost(message, tag = "28")]
+        CreateRoom(CreateRoom),
+        #[prost(message, tag = "29")]
+        ListRooms(Empty),
+        #[prost(message, tag = "30")]
+        JoinRoom(JoinRoom),
+        #[prost(message, tag = "31")]
+        LeaveRoom(Empty),
+        #[prost(message, tag = "32")]
+        UpdateRoom(UpdateRoom),
+        #[prost(message, tag = "33")]
+        TransferRoom(TransferRoom),
+        #[prost(message, tag = "34")]
+        DeleteRoom(RoomRef),
     }
 }
 
@@ -83,7 +97,7 @@ pub struct ServerMsg {
     pub request_id: u64,
     #[prost(
         oneof = "server_msg::Body",
-        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20"
+        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23"
     )]
     pub body: Option<server_msg::Body>,
 }
@@ -116,6 +130,124 @@ pub mod server_msg {
         LinkApproval(LinkApprovalMsg),
         #[prost(message, tag = "20")]
         AccountCerts(AccountCerts),
+        #[prost(message, tag = "21")]
+        RoomCreated(RoomRef),
+        #[prost(message, tag = "22")]
+        Rooms(Rooms),
+        /// Событие от сервера (`request_id` = 0).
+        #[prost(message, tag = "23")]
+        Event(Event),
+    }
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct CreateRoom {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(bool, tag = "2")]
+    pub private: bool,
+    /// Пароль приватной комнаты (только пропуск на сервере, не ключ шифрования).
+    #[prost(string, tag = "3")]
+    pub password: String,
+    #[prost(bool, tag = "4")]
+    pub persistent: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct JoinRoom {
+    #[prost(int64, tag = "1")]
+    pub room_id: i64,
+    #[prost(string, tag = "2")]
+    pub password: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct UpdateRoom {
+    #[prost(int64, tag = "1")]
+    pub room_id: i64,
+    #[prost(string, optional, tag = "2")]
+    pub name: Option<String>,
+    #[prost(bool, optional, tag = "3")]
+    pub private: Option<bool>,
+    #[prost(string, optional, tag = "4")]
+    pub password: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct TransferRoom {
+    #[prost(int64, tag = "1")]
+    pub room_id: i64,
+    #[prost(int64, tag = "2")]
+    pub new_owner_id: i64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct RoomRef {
+    #[prost(int64, tag = "1")]
+    pub room_id: i64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct RoomInfo {
+    #[prost(int64, tag = "1")]
+    pub id: i64,
+    #[prost(string, tag = "2")]
+    pub name: String,
+    #[prost(bool, tag = "3")]
+    pub private: bool,
+    #[prost(bool, tag = "4")]
+    pub persistent: bool,
+    /// Для приватной комнаты снаружи — не передаётся (0 / пусто, `details_hidden`).
+    #[prost(int64, tag = "5")]
+    pub owner_id: i64,
+    #[prost(int64, repeated, tag = "6")]
+    pub members: Vec<i64>,
+    #[prost(bool, tag = "7")]
+    pub details_hidden: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Rooms {
+    #[prost(message, repeated, tag = "1")]
+    pub rooms: Vec<RoomInfo>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct MemberEvent {
+    #[prost(int64, tag = "1")]
+    pub room_id: i64,
+    #[prost(int64, tag = "2")]
+    pub account_id: i64,
+    #[prost(int64, tag = "3")]
+    pub device_id: i64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Event {
+    #[prost(oneof = "event::Kind", tags = "1, 2, 3, 4")]
+    pub kind: Option<event::Kind>,
+}
+
+pub mod event {
+    use super::*;
+
+    #[derive(Clone, PartialEq, Oneof)]
+    pub enum Kind {
+        #[prost(message, tag = "1")]
+        MemberJoined(MemberEvent),
+        #[prost(message, tag = "2")]
+        MemberLeft(MemberEvent),
+        #[prost(message, tag = "3")]
+        RoomDeleted(RoomRef),
+        /// Список комнат изменился — клиент перечитывает его (`ListRooms`).
+        #[prost(message, tag = "4")]
+        RoomsChanged(Empty),
+    }
+}
+
+impl ServerMsg {
+    pub fn event(kind: event::Kind) -> Self {
+        Self::new(0, server_msg::Body::Event(Event { kind: Some(kind) }))
     }
 }
 
@@ -407,6 +539,16 @@ mod tests {
             C::RejectLink(DeviceRef::default()),
             C::TakeLinkApproval(Empty {}),
             C::GetAccountCerts(AccountRef::default()),
+            C::CreateRoom(CreateRoom::default()),
+            C::ListRooms(Empty {}),
+            C::JoinRoom(JoinRoom::default()),
+            C::LeaveRoom(Empty {}),
+            C::UpdateRoom(UpdateRoom {
+                name: Some("x".into()),
+                ..Default::default()
+            }),
+            C::TransferRoom(TransferRoom::default()),
+            C::DeleteRoom(RoomRef::default()),
         ];
         for b in clients {
             let m = ClientMsg::new(1, b);
@@ -424,6 +566,11 @@ mod tests {
             S::LinkRequests(LinkRequests::default()),
             S::LinkApproval(LinkApprovalMsg::default()),
             S::AccountCerts(AccountCerts::default()),
+            S::RoomCreated(RoomRef::default()),
+            S::Rooms(Rooms::default()),
+            S::Event(Event {
+                kind: Some(event::Kind::RoomsChanged(Empty {})),
+            }),
         ];
         for b in servers {
             let m = ServerMsg::new(1, b);
