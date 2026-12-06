@@ -6,7 +6,7 @@
 //! * подписи, которые проверяет сервер: вход по сессии и сброс пароля по фразе.
 
 use bip39::Language;
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 pub const CERT_CONTEXT: &[u8] = b"nexus-device-cert-v1";
