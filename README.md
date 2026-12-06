@@ -23,6 +23,7 @@
 | 2c | [E2EE комнаты](docs/stage2/03-room-e2ee.md) | OpenMLS + SFrame, смена участников без обрывов голоса |
 | 2f | [Гибрид P2P/SFU](docs/stage2/04-hybrid-p2p.md) | NAT-матрица, переключение путей без замирания |
 | 3 | [Ядро сервера — ход работ](docs/stage3/01-server-core.md) | БД, аккаунты, Telegram-регистрация, сессии, Device Lock, шлюз TLS 1.3 (PQ), бот, nexus-admin, systemd, проверка на Debian 12 |
+| 4 | [E2EE на клиенте — ход работ](docs/stage4/01-e2ee-keys.md) | Фраза, ключи, сертификаты устройств, архив, вложения |
 | 08 | [Решения владельца](docs/architecture/08-decisions.md) | Копии в `Roskud/backup`, подтверждение регистрации через Telegram-бота |
 | — | [Дорожная карта](docs/ROADMAP.md) | Этапы и критерии готовности |
 
