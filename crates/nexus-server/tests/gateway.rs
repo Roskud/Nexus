@@ -61,6 +61,16 @@ async fn start(limits: GatewayLimits) -> Server {
     )
     .unwrap();
     gw.attach_sfu(sfu, ev_rx);
+    let eph = Db::open_with(
+        &dir.path().join("eph.db"),
+        1,
+        nexus_server::db::EPHEMERAL_MIGRATIONS,
+    )
+    .unwrap();
+    gw.attach_chat(Arc::new(nexus_server::chat::RoomChat::new(
+        eph,
+        Arc::new(SystemClock),
+    )));
     tokio::spawn(gw.serve(listener, acceptor));
     Server {
         pin: ServerPin {
@@ -878,4 +888,150 @@ async fn voice_through_gateway_and_sfu() {
     clients[1].reset();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(clients[1].count_from(1), 0);
+}
+
+/// Чат комнаты по сети: отправка, событие участникам, история, правка, удаление у всех.
+#[tokio::test]
+async fn room_chat_over_network() {
+    use nexus_proto::{
+        CreateRoom, EditRoomMessage, JoinRoom, MessageRef, RoomHistory, RoomRef, SendRoomMessage,
+        event::Kind as Ev,
+    };
+    let s = start(GatewayLimits::default()).await;
+    let (ka, kb, kc) = (key(), key(), key());
+    let ta = register(&s, "dina", 41, &ka).await;
+    let tb = register(&s, "egor", 42, &kb).await;
+    let tc = register(&s, "fima", 43, &kc).await;
+    let (mut a, _) = resume(&s, &ta, &ka).await;
+    let (mut b, rb) = resume(&s, &tb, &kb).await;
+    let (mut c, _) = resume(&s, &tc, &kc).await;
+    let S::Authenticated(idb) = rb else { panic!() };
+    let S::RoomCreated(RoomRef { room_id }) = a
+        .request(C::CreateRoom(CreateRoom {
+            name: "Чат".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let join = C::JoinRoom(JoinRoom {
+        room_id,
+        password: String::new(),
+    });
+    for x in [&mut a, &mut b] {
+        assert!(matches!(x.request(join.clone()).await.unwrap(), S::Ok(_)));
+    }
+    let next_msg = async |x: &mut nexus_client_core::net::Connection| loop {
+        let e = tokio::time::timeout(Duration::from_secs(5), x.next_event())
+            .await
+            .expect("event")
+            .unwrap();
+        match e {
+            Ev::RoomMessage(_) | Ev::RoomMessageDeleted(_) => break e,
+            _ => {}
+        }
+    };
+    let send = |text: &[u8]| {
+        C::SendRoomMessage(SendRoomMessage {
+            room_id,
+            epoch: 1,
+            ciphertext: text.to_vec(),
+        })
+    };
+    // Не в комнате — нельзя ни писать, ни читать.
+    assert_eq!(
+        err_code(&c.request(send(b"x")).await.unwrap()),
+        "chat_not_in_room"
+    );
+    let S::RoomMessageSent(sent) = a.request(send(b"ct-1")).await.unwrap() else {
+        panic!()
+    };
+    let Ev::RoomMessage(m) = next_msg(&mut b).await else {
+        panic!()
+    };
+    assert_eq!(
+        (m.id, m.ciphertext.as_slice(), m.edited_at),
+        (sent.message_id, &b"ct-1"[..], 0)
+    );
+    let S::RoomMessageSent(sent_b) = b.request(send(b"ct-2")).await.unwrap() else {
+        panic!()
+    };
+    // Автор тоже получает своё сообщение (для других его устройств и порядка в ленте).
+    let Ev::RoomMessage(echo) = next_msg(&mut b).await else { panic!() };
+    assert_eq!(echo.id, sent_b.message_id);
+    assert_eq!(
+        err_code(
+            &c.request(C::RoomHistory(RoomHistory {
+                room_id,
+                before_id: 0,
+                limit: 10
+            }))
+            .await
+            .unwrap()
+        ),
+        "chat_not_in_room"
+    );
+    let S::RoomMessages(h) = b
+        .request(C::RoomHistory(RoomHistory {
+            room_id,
+            before_id: 0,
+            limit: 10,
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(h.messages.len(), 2);
+    assert_eq!(h.messages[1].sender_device, idb.device_id);
+    // Чужое не правится; своё — да, участники получают новую версию.
+    let edit = |id, ct: &[u8]| {
+        C::EditRoomMessage(EditRoomMessage {
+            message_id: id,
+            epoch: 2,
+            ciphertext: ct.to_vec(),
+        })
+    };
+    assert_eq!(
+        err_code(&b.request(edit(sent.message_id, b"hack")).await.unwrap()),
+        "forbidden"
+    );
+    assert!(matches!(
+        a.request(edit(sent.message_id, b"ct-1b")).await.unwrap(),
+        S::Ok(_)
+    ));
+    let Ev::RoomMessage(m) = next_msg(&mut b).await else {
+        panic!()
+    };
+    assert!(m.edited_at > 0 && m.ciphertext == b"ct-1b");
+    // Участник не удаляет чужое; владелец комнаты удаляет сообщение участника у всех.
+    let del = |id| C::DeleteRoomMessage(MessageRef { message_id: id });
+    assert_eq!(
+        err_code(&b.request(del(sent.message_id)).await.unwrap()),
+        "forbidden"
+    );
+    assert!(matches!(
+        a.request(del(sent_b.message_id)).await.unwrap(),
+        S::Ok(_)
+    ));
+    let Ev::RoomMessageDeleted(d) = next_msg(&mut b).await else {
+        panic!()
+    };
+    assert_eq!(d.message_id, sent_b.message_id);
+    // Удалённое и в журнале аудита.
+    let n: i64 = s
+        .auth
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT count(*) FROM audit_log WHERE action = 'chat.delete'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
 }

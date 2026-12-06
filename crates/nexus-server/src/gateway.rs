@@ -22,6 +22,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::auth::{AuthError, AuthService, Authed, Clock, DeviceInfo, KeyAlg};
+use crate::chat::{ChatError, RoomChat};
 use crate::hub::Hub;
 use crate::mls_ds::{Ds, DsError};
 use crate::rooms::{RoomError, RoomService};
@@ -75,6 +76,8 @@ pub struct Gateway {
     started: std::time::Instant,
     /// SFU (пересылка голоса). Без него сервер работает, но медиасоединения отклоняются.
     sfu: std::sync::OnceLock<SfuHandle>,
+    /// Чат комнат (отдельная БД, 24 ч).
+    chat: std::sync::OnceLock<Arc<RoomChat>>,
 }
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -143,6 +146,7 @@ impl Gateway {
         Arc::new(Self {
             ds: Mutex::new(Ds::default()),
             sfu: std::sync::OnceLock::new(),
+            chat: std::sync::OnceLock::new(),
             started: std::time::Instant::now(),
             auth,
             clock,
@@ -314,6 +318,14 @@ impl Gateway {
         })
     }
 
+    pub fn attach_chat(&self, chat: Arc<RoomChat>) {
+        let _ = self.chat.set(chat);
+    }
+
+    pub fn chat(&self) -> Option<&Arc<RoomChat>> {
+        self.chat.get()
+    }
+
     fn sfu(&self) -> Option<&SfuHandle> {
         self.sfu.get()
     }
@@ -460,6 +472,10 @@ impl Gateway {
                 | C::MlsGroupCreated(_)
                 | C::MlsCommit(_)
                 | C::MediaOffer(_)
+                | C::SendRoomMessage(_)
+                | C::EditRoomMessage(_)
+                | C::DeleteRoomMessage(_)
+                | C::RoomHistory(_)
         ) {
             return self.handle_room(id, body, st).await;
         }
@@ -490,7 +506,11 @@ impl Gateway {
             | C::DeleteRoom(_)
             | C::MlsGroupCreated(_)
             | C::MlsCommit(_)
-            | C::MediaOffer(_) => unreachable!("room messages are handled by handle_room"),
+            | C::MediaOffer(_)
+            | C::SendRoomMessage(_)
+            | C::EditRoomMessage(_)
+            | C::DeleteRoomMessage(_)
+            | C::RoomHistory(_) => unreachable!("room messages are handled by handle_room"),
             C::RegisterStart(r) => self
                 .auth
                 .start_registration(&r.username, &r.password, ip)
@@ -806,6 +826,11 @@ impl Gateway {
             C::DeleteRoom(m) => match self.rooms.delete(a, m.room_id).await {
                 Ok(evicted) => {
                     self.ds.lock().unwrap().drop_room(m.room_id);
+                    if let Some(chat) = self.chat()
+                        && let Err(e) = chat.purge_room(m.room_id).await
+                    {
+                        tracing::warn!("chat purge: {e}");
+                    }
                     if let Some(sfu) = self.sfu() {
                         for d in &evicted {
                             let _ = sfu.leave(*d);
@@ -832,6 +857,10 @@ impl Gateway {
                     ds.commit(m.room_id, a.device_id, m.epoch, m.commit, m.group_info, now)
                 });
             }
+            C::SendRoomMessage(_)
+            | C::EditRoomMessage(_)
+            | C::DeleteRoomMessage(_)
+            | C::RoomHistory(_) => return self.handle_chat(id, a, body).await,
             C::MediaOffer(o) => {
                 let Some(room) = self.rooms.room_of(a.device_id) else {
                     return ServerMsg::error(
@@ -917,6 +946,144 @@ impl Gateway {
                     DsError::StaleEpoch => "mls_stale_epoch",
                     DsError::TooLarge => "mls_too_large",
                     DsError::Empty => "mls_empty",
+                };
+                ServerMsg::error(id, code, e.to_string(), 0)
+            }
+        }
+    }
+}
+
+fn proto_message(m: crate::chat::ChatMessage) -> nexus_proto::RoomMessage {
+    nexus_proto::RoomMessage {
+        id: m.id,
+        room_id: m.room_id,
+        sender_account: m.sender_account,
+        sender_device: m.sender_device,
+        epoch: m.epoch,
+        ciphertext: m.ciphertext,
+        created_at: m.created_at,
+        edited_at: m.edited_at.unwrap_or(0),
+    }
+}
+
+impl Gateway {
+    /// Разослать событие всем устройствам в комнате.
+    fn to_room(&self, room_id: i64, ev: Ev) {
+        let msg = ServerMsg::event(ev);
+        self.hub.send_many(
+            self.rooms.members(room_id).into_iter().map(|(d, _)| d),
+            &msg,
+        );
+    }
+
+    /// Чат комнаты: только для тех, кто сейчас в этой комнате.
+    async fn handle_chat(&self, id: u64, a: Authed, body: C) -> ServerMsg {
+        let Some(chat) = self.chat().cloned() else {
+            return ServerMsg::error(id, "chat_unavailable", "чат не настроен", 5);
+        };
+        let here = self.rooms.room_of(a.device_id);
+        let in_room = |room: i64| here == Some(room);
+        let r: Result<S, ChatError> = match body {
+            C::SendRoomMessage(m) => {
+                if !in_room(m.room_id) {
+                    return ServerMsg::error(id, "chat_not_in_room", "вы не в этой комнате", 0);
+                }
+                match chat
+                    .post(m.room_id, a.account_id, a.device_id, m.epoch, m.ciphertext)
+                    .await
+                {
+                    Ok(msg) => {
+                        let sent = S::RoomMessageSent(nexus_proto::RoomMessageSent {
+                            message_id: msg.id,
+                            created_at: msg.created_at,
+                        });
+                        self.to_room(m.room_id, Ev::RoomMessage(proto_message(msg)));
+                        Ok(sent)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            C::EditRoomMessage(m) => match chat.get(m.message_id).await {
+                Ok(old) if !in_room(old.room_id) => Err(ChatError::Forbidden),
+                Ok(_) => match chat
+                    .edit(m.message_id, a.account_id, m.epoch, m.ciphertext)
+                    .await
+                {
+                    Ok(msg) => {
+                        self.to_room(msg.room_id, Ev::RoomMessage(proto_message(msg)));
+                        Ok(S::Ok(Empty {}))
+                    }
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            },
+            C::DeleteRoomMessage(m) => match chat.get(m.message_id).await {
+                Ok(msg) => {
+                    let own = msg.sender_account == a.account_id;
+                    let allowed = own
+                        || self
+                            .rooms
+                            .can_moderate(a.account_id, msg.room_id)
+                            .await
+                            .unwrap_or(false);
+                    if !allowed {
+                        Err(ChatError::Forbidden)
+                    } else {
+                        match chat.delete(m.message_id).await {
+                            Ok(msg) => {
+                                if !own {
+                                    let _ = self
+                                        .rooms
+                                        .audit_action(
+                                            a.account_id,
+                                            "chat.delete",
+                                            format!(
+                                                "room:{} message:{} author:{}",
+                                                msg.room_id, msg.id, msg.sender_account
+                                            ),
+                                        )
+                                        .await;
+                                }
+                                self.to_room(
+                                    msg.room_id,
+                                    Ev::RoomMessageDeleted(nexus_proto::RoomMessageDeleted {
+                                        room_id: msg.room_id,
+                                        message_id: msg.id,
+                                    }),
+                                );
+                                Ok(S::Ok(Empty {}))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                }
+                Err(e) => Err(e),
+            },
+            C::RoomHistory(h) => {
+                if !in_room(h.room_id) {
+                    return ServerMsg::error(id, "chat_not_in_room", "вы не в этой комнате", 0);
+                }
+                chat.history(h.room_id, h.before_id, h.limit)
+                    .await
+                    .map(|v| {
+                        S::RoomMessages(nexus_proto::RoomMessages {
+                            messages: v.into_iter().map(proto_message).collect(),
+                        })
+                    })
+            }
+            _ => unreachable!("not a chat message"),
+        };
+        match r {
+            Ok(b) => ServerMsg::new(id, b),
+            Err(e) => {
+                let code = match &e {
+                    ChatError::NotFound => "chat_not_found",
+                    ChatError::Forbidden => "forbidden",
+                    ChatError::BadSize => "chat_bad_size",
+                    ChatError::Db(err) => {
+                        tracing::error!("chat db: {err}");
+                        "internal"
+                    }
                 };
                 ServerMsg::error(id, code, e.to_string(), 0)
             }

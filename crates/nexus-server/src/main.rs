@@ -101,8 +101,17 @@ async fn run(cfg: Config) {
         notifier.clone(),
         pepper,
     ));
+    let clock_for_chat: Arc<dyn nexus_server::auth::Clock> = clock.clone();
     let gw = Gateway::with_defaults(auth.clone(), clock, GatewayLimits::from_config(&cfg.limits));
     let rooms = gw.rooms().clone();
+    let ephemeral = Db::open_with(
+        &cfg.database.ephemeral_path,
+        1,
+        nexus_server::db::EPHEMERAL_MIGRATIONS,
+    )
+    .unwrap_or_else(|e| fatal(1, &format!("room chat database: {e}")));
+    let chat = Arc::new(nexus_server::chat::RoomChat::new(ephemeral, clock_for_chat));
+    gw.attach_chat(chat.clone());
     // SFU: отдельный поток медиа на UDP-порту (00-architecture §3.1).
     let (sfu_tx, sfu_rx) = tokio::sync::mpsc::channel(4096);
     let media_public =
@@ -182,6 +191,7 @@ async fn run(cfg: Config) {
     let jobs = {
         let auth = auth.clone();
         let rooms = rooms.clone();
+        let chat = chat.clone();
         tokio::spawn(async move {
             let mut t = tokio::time::interval(Duration::from_secs(3600));
             loop {
@@ -193,6 +203,13 @@ async fn run(cfg: Config) {
                     Ok(n) if n > 0 => tracing::info!("removed {n} inactive temporary rooms"),
                     Ok(_) => {}
                     Err(e) => tracing::warn!("room cleanup: {e}"),
+                }
+                match chat.cleanup().await {
+                    Ok(n) if n > 0 => {
+                        tracing::info!("removed {n} room chat messages older than 24 h")
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("chat cleanup: {e}"),
                 }
             }
         })

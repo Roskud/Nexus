@@ -150,14 +150,35 @@ fn configure(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 pub fn migrate(conn: &mut Connection) -> rusqlite::Result<u32> {
+    migrate_with(conn, MIGRATIONS)
+}
+
+/// Отдельная БД чатов комнат (`rooms_ephemeral.db`): сообщения живут 24 ч и не попадают
+/// в резервные копии (01-requirements A-12).
+pub const EPHEMERAL_MIGRATIONS: &[&str] = &[r#"
+    CREATE TABLE room_messages (
+        id              INTEGER PRIMARY KEY,
+        room_id         INTEGER NOT NULL,
+        sender_account  INTEGER NOT NULL,
+        sender_device   INTEGER NOT NULL,
+        epoch           INTEGER NOT NULL,       -- эпоха MLS, ключом которой зашифровано
+        ciphertext      BLOB NOT NULL,          -- сервер не может прочитать
+        created_at      INTEGER NOT NULL,
+        edited_at       INTEGER
+    );
+    CREATE INDEX room_messages_by_room ON room_messages(room_id, id);
+    CREATE INDEX room_messages_by_time ON room_messages(created_at);
+    "#];
+
+pub fn migrate_with(conn: &mut Connection, migrations: &[&str]) -> rusqlite::Result<u32> {
     let current: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
+    for (i, sql) in migrations.iter().enumerate().skip(current as usize) {
         let tx = conn.transaction()?;
         tx.execute_batch(sql)?;
         tx.pragma_update(None, "user_version", (i + 1) as u32)?;
         tx.commit()?;
     }
-    Ok(MIGRATIONS.len() as u32)
+    Ok(migrations.len() as u32)
 }
 
 #[derive(Clone)]
@@ -169,9 +190,14 @@ pub struct Db {
 
 impl Db {
     pub fn open(path: &Path, readers: usize) -> DbResult<Db> {
+        Self::open_with(path, readers, MIGRATIONS)
+    }
+
+    /// БД со своим набором миграций (чаты комнат).
+    pub fn open_with(path: &Path, readers: usize, migrations: &[&str]) -> DbResult<Db> {
         let mut conn = Connection::open(path)?;
         configure(&conn)?;
-        migrate(&mut conn)?;
+        migrate_with(&mut conn, migrations)?;
         let (tx, rx) = mpsc::channel::<Job>();
         thread::Builder::new()
             .name("db-writer".into())

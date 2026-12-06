@@ -26,7 +26,7 @@ pub struct ClientMsg {
     pub request_id: u64,
     #[prost(
         oneof = "client_msg::Body",
-        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37"
+        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41"
     )]
     pub body: Option<client_msg::Body>,
 }
@@ -97,6 +97,18 @@ pub mod client_msg {
         /// SDP-предложение медиасоединения с SFU (после входа в комнату). Ответ — `MediaAnswer`.
         #[prost(message, tag = "37")]
         MediaOffer(Sdp),
+        /// Чат комнаты (этап 6a): шифртекст E2EE, сервер не читает. Ответ — `RoomMessageSent`.
+        #[prost(message, tag = "38")]
+        SendRoomMessage(SendRoomMessage),
+        /// Правка своего сообщения (новый шифртекст). Ответ — `Ok`.
+        #[prost(message, tag = "39")]
+        EditRoomMessage(EditRoomMessage),
+        /// Удалить у всех: автор, владелец комнаты, модератор, администратор. Ответ — `Ok`.
+        #[prost(message, tag = "40")]
+        DeleteRoomMessage(MessageRef),
+        /// История чата за 24 ч, страницами. Ответ — `RoomMessages`.
+        #[prost(message, tag = "41")]
+        RoomHistory(RoomHistory),
     }
 }
 
@@ -106,7 +118,7 @@ pub struct ServerMsg {
     pub request_id: u64,
     #[prost(
         oneof = "server_msg::Body",
-        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24"
+        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26"
     )]
     pub body: Option<server_msg::Body>,
 }
@@ -148,6 +160,10 @@ pub mod server_msg {
         Event(Event),
         #[prost(message, tag = "24")]
         MediaAnswer(Sdp),
+        #[prost(message, tag = "25")]
+        RoomMessageSent(RoomMessageSent),
+        #[prost(message, tag = "26")]
+        RoomMessages(RoomMessages),
     }
 }
 
@@ -324,6 +340,88 @@ pub struct MlsCommitted {
 }
 
 #[derive(Clone, PartialEq, Message)]
+pub struct SendRoomMessage {
+    #[prost(int64, tag = "1")]
+    pub room_id: i64,
+    /// Эпоха MLS, ключом которой зашифровано сообщение.
+    #[prost(uint64, tag = "2")]
+    pub epoch: u64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub ciphertext: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct EditRoomMessage {
+    #[prost(int64, tag = "1")]
+    pub message_id: i64,
+    #[prost(uint64, tag = "2")]
+    pub epoch: u64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub ciphertext: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct MessageRef {
+    #[prost(int64, tag = "1")]
+    pub message_id: i64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct RoomHistory {
+    #[prost(int64, tag = "1")]
+    pub room_id: i64,
+    /// Сообщения с id меньше этого (0 — самые последние).
+    #[prost(int64, tag = "2")]
+    pub before_id: i64,
+    /// До 100.
+    #[prost(uint32, tag = "3")]
+    pub limit: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct RoomMessageSent {
+    #[prost(int64, tag = "1")]
+    pub message_id: i64,
+    #[prost(int64, tag = "2")]
+    pub created_at: i64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct RoomMessage {
+    #[prost(int64, tag = "1")]
+    pub id: i64,
+    #[prost(int64, tag = "2")]
+    pub room_id: i64,
+    #[prost(int64, tag = "3")]
+    pub sender_account: i64,
+    #[prost(int64, tag = "4")]
+    pub sender_device: i64,
+    #[prost(uint64, tag = "5")]
+    pub epoch: u64,
+    #[prost(bytes = "vec", tag = "6")]
+    pub ciphertext: Vec<u8>,
+    #[prost(int64, tag = "7")]
+    pub created_at: i64,
+    /// 0 — не правилось.
+    #[prost(int64, tag = "8")]
+    pub edited_at: i64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct RoomMessages {
+    #[prost(message, repeated, tag = "1")]
+    pub messages: Vec<RoomMessage>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct RoomMessageDeleted {
+    #[prost(int64, tag = "1")]
+    pub room_id: i64,
+    #[prost(int64, tag = "2")]
+    pub message_id: i64,
+}
+
+#[derive(Clone, PartialEq, Message)]
 pub struct Sdp {
     #[prost(string, tag = "1")]
     pub sdp: String,
@@ -342,7 +440,7 @@ pub struct MediaSlot {
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Event {
-    #[prost(oneof = "event::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9")]
+    #[prost(oneof = "event::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11")]
     pub kind: Option<event::Kind>,
 }
 
@@ -371,6 +469,11 @@ pub mod event {
         MlsCommitted(MlsCommitted),
         #[prost(message, tag = "9")]
         MediaSlot(MediaSlot),
+        /// Новое или изменённое (`edited_at` ≠ 0) сообщение чата комнаты.
+        #[prost(message, tag = "10")]
+        RoomMessage(RoomMessage),
+        #[prost(message, tag = "11")]
+        RoomMessageDeleted(RoomMessageDeleted),
     }
 }
 
@@ -681,6 +784,10 @@ mod tests {
             C::MlsGroupCreated(MlsGroupCreated::default()),
             C::MlsCommit(MlsCommit::default()),
             C::MediaOffer(Sdp::default()),
+            C::SendRoomMessage(SendRoomMessage::default()),
+            C::EditRoomMessage(EditRoomMessage::default()),
+            C::DeleteRoomMessage(MessageRef::default()),
+            C::RoomHistory(RoomHistory::default()),
         ];
         for b in clients {
             let m = ClientMsg::new(1, b);
@@ -701,6 +808,8 @@ mod tests {
             S::RoomCreated(RoomRef::default()),
             S::Rooms(Rooms::default()),
             S::MediaAnswer(Sdp::default()),
+            S::RoomMessageSent(RoomMessageSent::default()),
+            S::RoomMessages(RoomMessages::default()),
             S::Event(Event {
                 kind: Some(event::Kind::RoomsChanged(Empty {})),
             }),
@@ -715,6 +824,8 @@ mod tests {
             event::Kind::MlsRemove(MlsRemove::default()),
             event::Kind::MlsCommitted(MlsCommitted::default()),
             event::Kind::MediaSlot(MediaSlot::default()),
+            event::Kind::RoomMessage(RoomMessage::default()),
+            event::Kind::RoomMessageDeleted(RoomMessageDeleted::default()),
         ];
         for k in kinds {
             let m = ServerMsg::event(k);

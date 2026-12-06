@@ -49,7 +49,7 @@ pub enum RoomError {
 
 pub type RoomResult<T> = Result<T, RoomError>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
     Member,
     Moderator,
@@ -154,7 +154,16 @@ impl RoomService {
         }
     }
 
-    async fn role(&self, account_id: i64) -> RoomResult<Role> {
+    /// Может ли пользователь модерировать комнату (удалять чужие сообщения и т. п.):
+    /// владелец комнаты, модератор, администратор, владелец сервера.
+    pub async fn can_moderate(&self, account_id: i64, room_id: i64) -> RoomResult<bool> {
+        if self.role(account_id).await? >= Role::Moderator {
+            return Ok(true);
+        }
+        Ok(self.row(room_id).await?.owner_id == account_id)
+    }
+
+    pub async fn role(&self, account_id: i64) -> RoomResult<Role> {
         let r: Option<String> = self
             .db
             .read(move |c| {
@@ -191,17 +200,23 @@ impl RoomService {
     }
 
     async fn audit(&self, actor: i64, action: &'static str, room_id: i64) -> RoomResult<()> {
+        self.audit_action(actor, action, format!("room:{room_id}"))
+            .await
+    }
+
+    /// Запись в журнал аудита (действия модерации).
+    pub async fn audit_action(
+        &self,
+        actor: i64,
+        action: &'static str,
+        target: String,
+    ) -> RoomResult<()> {
         let now = self.clock.now();
         self.db
             .write(move |tx| {
                 tx.execute(
                     "INSERT INTO audit_log(actor, action, target, at) VALUES (?1, ?2, ?3, ?4)",
-                    params![
-                        format!("account:{actor}"),
-                        action,
-                        format!("room:{room_id}"),
-                        now
-                    ],
+                    params![format!("account:{actor}"), action, target, now],
                 )?;
                 Ok(())
             })
