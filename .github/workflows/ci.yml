@@ -19,3 +19,13 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+
+  # Сервер собирается в Debian 12: бинарник с хоста Ubuntu 24.04 требует GLIBC_2.38 и не запустится на VPS (этап 3c).
+  server-debian12:
+    runs-on: ubuntu-latest
+    container: rust:1-bookworm
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release -p nexus-server -p nexus-admin
+      - run: ./target/release/nexus-server --version && ./target/release/nexus-admin --version
+      - run: cargo test --release -p nexus-server

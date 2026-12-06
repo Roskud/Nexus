@@ -22,3 +22,37 @@ jobs:
           ref: ${{ env.TAG }}
       - run: zip -r "nexus-docs-${TAG}.zip" README.md docs deploy
       - run: gh release upload "$TAG" "nexus-docs-${TAG}.zip" --clobber
+
+  # Бинарники сервера для Debian 12 (production VPS): собираются в контейнере bookworm.
+  server-build:
+    runs-on: ubuntu-latest
+    container: rust:1-bookworm
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - run: cargo build --release -p nexus-server -p nexus-admin
+      - run: |
+          mkdir -p dist/nexus-server-debian12/bin dist/nexus-server-debian12/deploy
+          cp target/release/nexus-server target/release/nexus-admin dist/nexus-server-debian12/bin/
+          cp -r deploy/* dist/nexus-server-debian12/deploy/
+          tar -C dist -czf "nexus-server-${TAG}-debian12-x86_64.tar.gz" nexus-server-debian12
+          sha256sum "nexus-server-${TAG}-debian12-x86_64.tar.gz" > "nexus-server-${TAG}-debian12-x86_64.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server
+          path: nexus-server-*
+
+  server-upload:
+    needs: server-build
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: server
+      - run: gh release upload "$TAG" nexus-server-* --clobber --repo "${{ github.repository }}"

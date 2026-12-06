@@ -34,10 +34,20 @@ pub struct GatewayLimits {
     pub msgs_burst: f64,
 }
 
+impl GatewayLimits {
+    pub fn from_config(l: &crate::config::Limits) -> Self {
+        Self {
+            max_conns_per_ip: l.max_conns_per_ip,
+            max_conns_total: l.max_conns_total,
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for GatewayLimits {
     fn default() -> Self {
         Self {
-            max_conns_per_ip: 16,
+            max_conns_per_ip: 64,
             max_conns_total: 512,
             handshake_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(90),

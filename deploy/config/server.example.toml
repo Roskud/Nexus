@@ -59,3 +59,18 @@ argon2_t = 2
 argon2_p = 1
 argon2_concurrency = 2
 pepper_file = "/etc/nexus/secrets/pepper"
+
+[limits]
+registrations_per_ip_hour = 10
+registrations_per_subnet_hour = 30   # мягче: CGNAT
+registrations_global_hour = 60
+login_failures_per_account = 5
+logins_per_ip_minute = 30
+max_conns_per_ip = 64                # офис или CGNAT: много людей за одним IP
+max_conns_total = 512
+
+[admin]
+socket = "/run/nexus/admin.sock"      # nexus-admin работает только через этот сокет (по SSH)
+warn_rss_mb = 120                     # предупреждение до MemoryHigh=150M
+warn_mem_available_pct = 10           # свободной RAM на VPS меньше 10 %
+warn_disk_used_pct = 85

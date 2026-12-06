@@ -23,6 +23,30 @@ pub struct Config {
     pub auth: Auth,
     #[serde(default)]
     pub limits: Limits,
+    #[serde(default)]
+    pub admin: Admin,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Admin {
+    /// Unix-сокет для `nexus-admin` (доступ — только по SSH: права 0660, группа nexus-admin).
+    pub socket: PathBuf,
+    /// Пороги предупреждений.
+    pub warn_rss_mb: u64,
+    pub warn_mem_available_pct: u64,
+    pub warn_disk_used_pct: u64,
+}
+
+impl Default for Admin {
+    fn default() -> Self {
+        Self {
+            socket: "/run/nexus/admin.sock".into(),
+            warn_rss_mb: 120,
+            warn_mem_available_pct: 10,
+            warn_disk_used_pct: 85,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -203,6 +227,10 @@ pub struct Limits {
     pub login_failures_per_account: u32,
     /// Попыток входа с IP в минуту.
     pub logins_per_ip_minute: u32,
+    /// Одновременных подключений с одного IP (офис или CGNAT провайдера — много людей за одним адресом).
+    pub max_conns_per_ip: u32,
+    /// Одновременных подключений всего.
+    pub max_conns_total: u32,
 }
 
 impl Default for Limits {
@@ -213,6 +241,8 @@ impl Default for Limits {
             registrations_global_hour: 60,
             login_failures_per_account: 5,
             logins_per_ip_minute: 30,
+            max_conns_per_ip: 64,
+            max_conns_total: 512,
         }
     }
 }

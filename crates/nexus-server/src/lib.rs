@@ -3,8 +3,12 @@
 //! Этап 3a: конфиг, база данных, аккаунты (регистрация через Telegram, вход, сессии, Device Lock).
 //! Шлюз TLS/WebSocket, Telegram-бот, admin-сокет и SFU подключаются на этапах 3b–3c.
 
+pub mod admin;
 pub mod auth;
 pub mod config;
 pub mod db;
 pub mod gateway;
+pub mod metrics;
+pub mod systemd;
+pub mod telegram;
 pub mod tls;

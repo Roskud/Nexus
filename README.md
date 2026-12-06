@@ -4,7 +4,7 @@
 Голос (Opus, WebRTC/UDP, SFU), чаты голосовых комнат, друзья и личные сообщения, демонстрация экрана и веб-камера, сквозное шифрование (MLS + SFrame).
 Клиент: Rust + Slint, Windows 10/11. Сервер: Rust, Debian 12 (Москва, 1 vCPU / ~955 МБ RAM, рядом с TeamSpeak).
 
-**Статус: этап 3 — ядро сервера (3a, 3b готовы).** Этап 2 выполнен без Windows-части (WASAPI, APM, видео — ждут доступа к Windows).
+**Статус: этап 3 (ядро сервера) готов.** Этап 2 выполнен без Windows-части (WASAPI, APM, видео — ждут доступа к Windows).
 Код в `crates/` — только каркас workspace с границами модулей. Ни одна функция продукта ещё не реализована и не протестирована.
 
 ## Документы этапа 1
@@ -22,7 +22,7 @@
 | 2b | [Голосовой тракт](docs/stage2/02-audio-pipeline.md) | Opus, адаптивный jitter buffer, VAD/PTT, микшер, симулятор сети |
 | 2c | [E2EE комнаты](docs/stage2/03-room-e2ee.md) | OpenMLS + SFrame, смена участников без обрывов голоса |
 | 2f | [Гибрид P2P/SFU](docs/stage2/04-hybrid-p2p.md) | NAT-матрица, переключение путей без замирания |
-| 3 | [Ядро сервера — ход работ](docs/stage3/01-server-core.md) | 3a: БД, аккаунты, Telegram-регистрация, сессии, Device Lock; 3b: шлюз TLS 1.3 (PQ) + WebSocket |
+| 3 | [Ядро сервера — ход работ](docs/stage3/01-server-core.md) | БД, аккаунты, Telegram-регистрация, сессии, Device Lock, шлюз TLS 1.3 (PQ), бот, nexus-admin, systemd, проверка на Debian 12 |
 | 08 | [Решения владельца](docs/architecture/08-decisions.md) | Копии в `Roskud/backup`, подтверждение регистрации через Telegram-бота |
 | — | [Дорожная карта](docs/ROADMAP.md) | Этапы и критерии готовности |
 

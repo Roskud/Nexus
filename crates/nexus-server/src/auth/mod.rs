@@ -39,6 +39,25 @@ pub trait Notifier: Send + Sync {
     fn telegram(&self, chat_id: i64, text: String);
 }
 
+/// Notifier, который подключается позже (бот создаётся после сервиса аккаунтов).
+#[derive(Default)]
+pub struct DeferredNotifier(std::sync::OnceLock<Arc<dyn Notifier>>);
+
+impl DeferredNotifier {
+    pub fn set(&self, n: Arc<dyn Notifier>) {
+        let _ = self.0.set(n);
+    }
+}
+
+impl Notifier for DeferredNotifier {
+    fn telegram(&self, chat_id: i64, text: String) {
+        match self.0.get() {
+            Some(n) => n.telegram(chat_id, text),
+            None => tracing::info!(chat_id, "telegram notification (bot disabled): {text}"),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
     #[error("имя пользователя: 3–32 символа, латиница, цифры, «_» и «.»")]
@@ -702,6 +721,26 @@ impl AuthService {
                 Ok(n > 0)
             })
             .await?)
+    }
+
+    /// Одобрить аккаунт (режим `require_admin_approval`).
+    pub async fn admin_approve(&self, username: &str, actor: &str) -> AuthResult<bool> {
+        let now = self.clock.now();
+        let (u, a) = (username.to_string(), actor.to_string());
+        Ok(self
+            .db
+            .write(move |tx| {
+                let n = tx.execute("UPDATE accounts SET approved = 1 WHERE username = ?1 AND approved = 0", [&u])?;
+                if n > 0 {
+                    tx.execute("INSERT INTO audit_log(actor, action, target, at) VALUES (?1, 'account.approve', ?2, ?3)", params![a, u, now])?;
+                }
+                Ok(n > 0)
+            })
+            .await?)
+    }
+
+    pub fn db(&self) -> &Db {
+        &self.db
     }
 
     pub async fn admin_unbind_device(&self, device_id: i64, actor: &str) -> AuthResult<bool> {

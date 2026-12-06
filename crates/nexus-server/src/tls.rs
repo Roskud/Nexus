@@ -47,6 +47,15 @@ pub fn spki_pin(cert_der: &[u8]) -> Result<[u8; 32], TlsError> {
     Ok(Sha256::digest(cert.public_key().raw).into())
 }
 
+/// Отпечаток SPKI первого сертификата из PEM.
+pub fn pin_from_pem(cert_pem: &[u8]) -> Result<[u8; 32], TlsError> {
+    let der = CertificateDer::pem_slice_iter(cert_pem)
+        .next()
+        .ok_or_else(|| TlsError::Pem("no certificate".into()))?
+        .map_err(|e| TlsError::Pem(e.to_string()))?;
+    spki_pin(&der)
+}
+
 pub fn acceptor_from_pem(
     cert_pem: &[u8],
     key_pem: &[u8],

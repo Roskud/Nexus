@@ -1,27 +1,35 @@
-//! Сервер NEXUS (этап 3b): шлюз signaling TLS 1.3 + WebSocket, аккаунты, сессии.
-//! Telegram-бот, admin-сокет, SFU и systemd notify подключаются на этапе 3c и далее.
+//! Сервер NEXUS (этап 3c): шлюз signaling TLS 1.3 + WebSocket, аккаунты, сессии, Telegram-бот,
+//! admin-сокет для `nexus-admin`, метрики с предупреждениями, systemd notify/watchdog.
+//! SFU, комнаты и сообщения подключаются на этапах 5–7.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use nexus_server::auth::{AuthService, Notifier, SystemClock};
+use nexus_server::admin::AdminCtx;
+use nexus_server::auth::{AuthService, DeferredNotifier, SystemClock};
 use nexus_server::config::Config;
 use nexus_server::db::Db;
 use nexus_server::gateway::{Gateway, GatewayLimits};
+use nexus_server::metrics::Metrics;
+use nexus_server::systemd;
 
-/// До подключения бота (этап 3c) уведомления только пишутся в журнал.
-struct LogNotifier;
-impl Notifier for LogNotifier {
-    fn telegram(&self, chat_id: i64, text: String) {
-        tracing::info!(
-            chat_id,
-            "telegram notification (bot not connected yet): {text}"
-        );
+/// glibc malloc для маленького VPS: Argon2id выделяет 19 МиБ на хеш в потоках пула tokio; без этого
+/// glibc поднимает порог mmap и оставляет эту память в аренах потоков (замер: RSS 8 → 128 МБ после
+/// 32 входов подряд). Фиксированный порог mmap возвращает крупные блоки ОС сразу, 2 арены
+/// ограничивают фрагментацию.
+fn tune_malloc() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: mallopt вызывается до создания потоков и не трогает существующие блоки.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 1024 * 1024);
+        libc::mallopt(libc::M_ARENA_MAX, 2);
     }
 }
 
 fn main() {
+    tune_malloc();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -83,20 +91,66 @@ async fn run(cfg: Config) {
                 ),
             )
         });
+
     let clock = Arc::new(SystemClock);
+    let notifier = Arc::new(DeferredNotifier::default());
     let auth = Arc::new(AuthService::new(
         db,
         cfg.clone(),
         clock.clone(),
-        Arc::new(LogNotifier),
+        notifier.clone(),
         pepper,
     ));
-    let gw = Gateway::new(auth.clone(), clock, GatewayLimits::default());
+    let gw = Gateway::new(auth.clone(), clock, GatewayLimits::from_config(&cfg.limits));
     tracing::info!(
         "listening on {} (TLS 1.3), server key pin sha256:{}",
         cfg.network.signaling_listen,
         hex::encode(pin)
     );
+
+    // Telegram-бот: без токена сервер работает, но регистрация невозможна (громкое предупреждение).
+    match std::fs::read_to_string(&cfg.telegram.token_file) {
+        Ok(token) if !token.trim().is_empty() => {
+            let api = Arc::new(nexus_server::telegram::HttpTelegram::new(
+                &cfg.telegram.api_base,
+                &token,
+            ));
+            notifier.set(nexus_server::telegram::spawn(
+                api,
+                auth.clone(),
+                tokio::runtime::Handle::current(),
+            ));
+            tracing::info!("telegram bot @{} started", cfg.telegram.bot_username);
+        }
+        _ => tracing::warn!(
+            "telegram bot token {} not found: REGISTRATION IS DISABLED until the token is configured",
+            cfg.telegram.token_file.display()
+        ),
+    }
+
+    let data_dir = cfg
+        .database
+        .path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| ".".into());
+    let metrics = Arc::new(Metrics::new(&data_dir, cfg.admin.clone()));
+    let ctx = Arc::new(AdminCtx {
+        auth: auth.clone(),
+        gateway: gw.clone(),
+        metrics: metrics.clone(),
+    });
+    #[cfg(unix)]
+    let admin = {
+        let path = cfg.admin.socket.clone();
+        tokio::spawn(async move {
+            if let Err(e) = nexus_server::admin::serve(&path, ctx).await {
+                tracing::error!("admin socket {}: {e}", path.display());
+            }
+        })
+    };
+    #[cfg(not(unix))]
+    drop(ctx);
 
     let jobs = {
         let auth = auth.clone();
@@ -110,11 +164,63 @@ async fn run(cfg: Config) {
             }
         })
     };
+
+    // Метрики раз в минуту: предупреждения в журнал (одно и то же — не чаще раза в 10 минут) и STATUS для systemd.
+    let monitor = {
+        let (gw, metrics) = (gw.clone(), metrics.clone());
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(Duration::from_secs(60));
+            let mut last_warn: HashMap<String, Instant> = HashMap::new();
+            loop {
+                t.tick().await;
+                let s = metrics.sample(gw.active_connections());
+                for w in &s.warnings {
+                    let key: String = w.chars().take(24).collect();
+                    if last_warn
+                        .get(&key)
+                        .is_none_or(|t| t.elapsed() > Duration::from_secs(600))
+                    {
+                        tracing::warn!("resource warning: {w}");
+                        last_warn.insert(key, Instant::now());
+                    }
+                }
+                let status = format!(
+                    "{} connections, RSS {:.0} MB, CPU {:.1} %",
+                    s.connections, s.rss_mb, s.cpu_pct
+                );
+                systemd::status(&status);
+            }
+        })
+    };
+
     let server = tokio::spawn(gw.serve(listener, acceptor));
+
+    // systemd: готовность и сторожевой таймер (Type=notify, WatchdogSec в unit-файле).
+    systemd::ready();
+    let watchdog = systemd::watchdog_period().map(|period| {
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(period / 2);
+            loop {
+                t.tick().await;
+                systemd::watchdog_ping();
+            }
+        })
+    });
+
     shutdown_signal().await;
+    systemd::stopping();
     tracing::info!("shutting down");
     server.abort();
     jobs.abort();
+    monitor.abort();
+    #[cfg(unix)]
+    {
+        admin.abort();
+        let _ = std::fs::remove_file(&cfg.admin.socket);
+    }
+    if let Some(w) = watchdog {
+        w.abort();
+    }
 }
 
 async fn shutdown_signal() {
