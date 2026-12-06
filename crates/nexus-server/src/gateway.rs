@@ -476,6 +476,7 @@ impl Gateway {
                 | C::EditRoomMessage(_)
                 | C::DeleteRoomMessage(_)
                 | C::RoomHistory(_)
+                | C::RoomSignal(_)
         ) {
             return self.handle_room(id, body, st).await;
         }
@@ -510,7 +511,8 @@ impl Gateway {
             | C::SendRoomMessage(_)
             | C::EditRoomMessage(_)
             | C::DeleteRoomMessage(_)
-            | C::RoomHistory(_) => unreachable!("room messages are handled by handle_room"),
+            | C::RoomHistory(_)
+            | C::RoomSignal(_) => unreachable!("room messages are handled by handle_room"),
             C::RegisterStart(r) => self
                 .auth
                 .start_registration(&r.username, &r.password, ip)
@@ -861,6 +863,38 @@ impl Gateway {
             | C::EditRoomMessage(_)
             | C::DeleteRoomMessage(_)
             | C::RoomHistory(_) => return self.handle_chat(id, a, body).await,
+            C::RoomSignal(m) => {
+                if self.rooms.room_of(a.device_id) != Some(m.room_id) {
+                    return ServerMsg::error(id, "not_in_room", "вы не в этой комнате", 0);
+                }
+                if m.data.is_empty() || m.data.len() > crate::mls_ds::MAX_MLS_BYTES {
+                    return ServerMsg::error(
+                        id,
+                        "bad_size",
+                        "пустые или слишком большие данные",
+                        0,
+                    );
+                }
+                let members: Vec<i64> = self
+                    .rooms
+                    .members(m.room_id)
+                    .into_iter()
+                    .map(|(d, _)| d)
+                    .filter(|&d| d != a.device_id && (m.to_device == 0 || d == m.to_device))
+                    .collect();
+                if m.to_device != 0 && members.is_empty() {
+                    return ServerMsg::error(id, "not_in_room", "получатель не в этой комнате", 0);
+                }
+                let ev = ServerMsg::event(Ev::RoomSignal(nexus_proto::RoomSignal {
+                    room_id: m.room_id,
+                    to_device: m.to_device,
+                    data: m.data,
+                    from_device: a.device_id,
+                    from_account: a.account_id,
+                }));
+                self.hub.send_many(members, &ev);
+                Ok(S::Ok(Empty {}))
+            }
             C::MediaOffer(o) => {
                 let Some(room) = self.rooms.room_of(a.device_id) else {
                     return ServerMsg::error(

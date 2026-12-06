@@ -624,6 +624,8 @@ async fn rooms_and_events_over_network() {
 struct MlsClient {
     c: nexus_client_core::net::Connection,
     m: nexus_crypto::room::Member,
+    /// Прочие события (чат, сигналы) — для проверок в тесте.
+    other: Vec<nexus_proto::event::Kind>,
 }
 
 impl MlsClient {
@@ -686,7 +688,7 @@ impl MlsClient {
                     }
                 }
                 Ev::MlsCommitted(c) => self.m.handle(&c.commit, now).unwrap(),
-                _ => {}
+                e => self.other.push(e),
             }
         }
     }
@@ -722,6 +724,7 @@ async fn mls_room_through_delivery_service() {
         cl.push(MlsClient {
             c,
             m: Member::with_cert(signer, cert, policy).unwrap(),
+            other: Vec::new(),
         });
     }
     let S::RoomCreated(nexus_proto::RoomRef { room_id }) = cl[0]
@@ -780,6 +783,20 @@ async fn mls_room_through_delivery_service() {
     // Ушедший не может расшифровать новый кадр.
     let mut gone_m = gone.m;
     assert!(gone_m.decrypt(&f, now).is_err());
+    // Сообщение в чат до прихода нового участника (шифрует клиент, сервер хранит шифртекст).
+    let (epoch, ct) = cl[0].m.seal_chat(b"do pavla").unwrap();
+    let S::RoomMessageSent(_) = cl[0]
+        .c
+        .request(C::SendRoomMessage(nexus_proto::SendRoomMessage {
+            room_id,
+            epoch,
+            ciphertext: ct,
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
     // Новый входит по GroupInfo, присланной вместе с Commit-ом удаления.
     let dk = key();
     let token = register(&s, "pavel", 200, &dk).await;
@@ -795,6 +812,7 @@ async fn mls_room_through_delivery_service() {
     cl.push(MlsClient {
         c,
         m: Member::with_cert(signer, cert, KeyPolicy::default()).unwrap(),
+        other: Vec::new(),
     });
     assert!(matches!(
         cl[2].c.request(join.clone()).await.unwrap(),
@@ -809,6 +827,47 @@ async fn mls_room_through_delivery_service() {
     assert!(cl.iter().all(|c| c.m.epoch() == Some(4)));
     let f = cl[2].m.encrypt(b"new", now).unwrap();
     assert_eq!(cl[0].m.decrypt(&f, now).unwrap(), b"new");
+
+    // История чата новичку: участник шлёт ему ключи прошлых эпох (без хранения на сервере).
+    let keys = cl[0].m.seal_history_keys(now).unwrap();
+    assert!(matches!(
+        cl[0]
+            .c
+            .request(C::RoomSignal(nexus_proto::RoomSignal {
+                room_id,
+                to_device: 0,
+                data: keys,
+                ..Default::default()
+            }))
+            .await
+            .unwrap(),
+        S::Ok(_)
+    ));
+    cl[2].pump(now).await;
+    let sig = cl[2]
+        .other
+        .iter()
+        .find_map(|e| match e {
+            nexus_proto::event::Kind::RoomSignal(s) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("room signal");
+    cl[2].m.open_chat(&sig.data).unwrap();
+    let S::RoomMessages(h) = cl[2]
+        .c
+        .request(C::RoomHistory(nexus_proto::RoomHistory {
+            room_id,
+            before_id: 0,
+            limit: 10,
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let opened = cl[2].m.open_chat(&h.messages[0].ciphertext).unwrap();
+    assert_eq!(opened.payload, b"do pavla");
+    assert_eq!(opened.sender.device_name, "mila");
 }
 
 /// Голос через шлюз: вход в комнату → SDP через signaling → пересылка SFU; события слотов.
@@ -959,7 +1018,9 @@ async fn room_chat_over_network() {
         panic!()
     };
     // Автор тоже получает своё сообщение (для других его устройств и порядка в ленте).
-    let Ev::RoomMessage(echo) = next_msg(&mut b).await else { panic!() };
+    let Ev::RoomMessage(echo) = next_msg(&mut b).await else {
+        panic!()
+    };
     assert_eq!(echo.id, sent_b.message_id);
     assert_eq!(
         err_code(

@@ -26,7 +26,7 @@ pub struct ClientMsg {
     pub request_id: u64,
     #[prost(
         oneof = "client_msg::Body",
-        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41"
+        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42"
     )]
     pub body: Option<client_msg::Body>,
 }
@@ -109,6 +109,10 @@ pub mod client_msg {
         /// История чата за 24 ч, страницами. Ответ — `RoomMessages`.
         #[prost(message, tag = "41")]
         RoomHistory(RoomHistory),
+        /// Служебные E2EE-данные участникам комнаты без хранения (например, ключи истории
+        /// чата новичку). Ответ — `Ok`.
+        #[prost(message, tag = "42")]
+        RoomSignal(RoomSignal),
     }
 }
 
@@ -414,6 +418,22 @@ pub struct RoomMessages {
 }
 
 #[derive(Clone, PartialEq, Message)]
+pub struct RoomSignal {
+    #[prost(int64, tag = "1")]
+    pub room_id: i64,
+    /// Кому (устройство в этой комнате); 0 — всем в комнате, кроме себя.
+    #[prost(int64, tag = "2")]
+    pub to_device: i64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub data: Vec<u8>,
+    /// Заполняет сервер в событии.
+    #[prost(int64, tag = "4")]
+    pub from_device: i64,
+    #[prost(int64, tag = "5")]
+    pub from_account: i64,
+}
+
+#[derive(Clone, PartialEq, Message)]
 pub struct RoomMessageDeleted {
     #[prost(int64, tag = "1")]
     pub room_id: i64,
@@ -440,7 +460,7 @@ pub struct MediaSlot {
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Event {
-    #[prost(oneof = "event::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11")]
+    #[prost(oneof = "event::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12")]
     pub kind: Option<event::Kind>,
 }
 
@@ -474,6 +494,8 @@ pub mod event {
         RoomMessage(RoomMessage),
         #[prost(message, tag = "11")]
         RoomMessageDeleted(RoomMessageDeleted),
+        #[prost(message, tag = "12")]
+        RoomSignal(RoomSignal),
     }
 }
 
@@ -788,6 +810,7 @@ mod tests {
             C::EditRoomMessage(EditRoomMessage::default()),
             C::DeleteRoomMessage(MessageRef::default()),
             C::RoomHistory(RoomHistory::default()),
+            C::RoomSignal(RoomSignal::default()),
         ];
         for b in clients {
             let m = ClientMsg::new(1, b);
@@ -826,6 +849,7 @@ mod tests {
             event::Kind::MediaSlot(MediaSlot::default()),
             event::Kind::RoomMessage(RoomMessage::default()),
             event::Kind::RoomMessageDeleted(RoomMessageDeleted::default()),
+            event::Kind::RoomSignal(RoomSignal::default()),
         ];
         for k in kinds {
             let m = ServerMsg::event(k);

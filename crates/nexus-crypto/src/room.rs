@@ -192,6 +192,41 @@ pub struct Member {
     counter: MonotonicCounter,
     enc_cache: Option<(u64, EncryptionKey)>,
     dec_cache: HashMap<sframe::header::KeyId, DecryptionKey>,
+    /// Ключи чата по эпохам (живут 24 ч + запас, см. [`CHAT_KEY_TTL_MS`]).
+    chat_keys: std::collections::BTreeMap<u64, ChatKey>,
+    /// Сертификаты всех участников, которых видело устройство (ключ — открытый ключ MLS).
+    known_certs: HashMap<Vec<u8>, DeviceCert>,
+}
+
+struct ChatKey {
+    key: zeroize::Zeroizing<[u8; 32]>,
+    since: u64,
+}
+
+/// Метка экспортёра MLS для ключа чата комнаты.
+pub const CHAT_EXPORTER_LABEL: &str = "NEXUS room chat v1";
+/// Сколько хранить ключи чата: история чата — 24 ч, плюс час запаса.
+pub const CHAT_KEY_TTL_MS: u64 = 25 * 3600 * 1000;
+const CHAT_VERSION: u8 = 1;
+const CHAT_SIG_CONTEXT: &[u8] = b"NEXUS chat signature v1";
+
+/// Что внутри сообщения чата.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatKind {
+    /// Сообщение приложения (текст, правка, реакция — формат решает клиент).
+    Message = 1,
+    /// Ключи прошлых эпох для нового участника (история за 24 ч), импортируются автоматически.
+    HistoryKeys = 2,
+}
+
+/// Расшифрованное сообщение чата с проверенным автором.
+#[derive(Debug, Clone)]
+pub struct ChatOpened {
+    pub kind: ChatKind,
+    pub epoch: u64,
+    pub payload: Vec<u8>,
+    /// Сертификат устройства-автора (подпись проверена его ключом MLS).
+    pub sender: DeviceCert,
 }
 
 impl Member {
@@ -282,6 +317,8 @@ impl Member {
             counter: MonotonicCounter::default(),
             enc_cache: None,
             dec_cache: HashMap::new(),
+            chat_keys: std::collections::BTreeMap::new(),
+            known_certs: HashMap::new(),
         }
     }
 
@@ -535,6 +572,17 @@ impl Member {
             base,
             retired_at: None,
         });
+        let chat = g
+            .export_secret(self.provider.crypto(), CHAT_EXPORTER_LABEL, b"", 32)
+            .map_err(mls)?;
+        let mut key = zeroize::Zeroizing::new([0u8; 32]);
+        key.copy_from_slice(&chat);
+        self.chat_keys.insert(epoch, ChatKey { key, since: now });
+        for m in g.members() {
+            if let Ok(cert) = validate_member(&m.credential, &m.signature_key, &self.verifier) {
+                self.known_certs.insert(m.signature_key.clone(), cert);
+            }
+        }
         if immediate || self.send_epoch.is_none() || self.policy.switch_delay_ms == 0 {
             self.switch_to(epoch, now);
         } else {
@@ -561,6 +609,9 @@ impl Member {
 
     /// Время идёт: переключение ключа отправки и стирание старых эпох.
     pub fn tick(&mut self, now: u64) {
+        let current = self.epoch();
+        self.chat_keys
+            .retain(|&e, k| Some(e) == current || now < k.since + CHAT_KEY_TTL_MS);
         if let Some((e, at)) = self.pending_switch
             && now >= at
         {
@@ -635,6 +686,61 @@ impl Member {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Чат: автор подписан, после смены эпох старые сообщения читаются, новичок получает
+    /// историю за 24 ч от участника, ушедший не читает новые, подделка не проходит,
+    /// через 25 ч ключи стираются.
+    #[test]
+    fn room_chat_seal_open_history_and_expiry() {
+        let mut a = Member::new("a", KeyPolicy::default());
+        let mut b = Member::new("b", KeyPolicy::default());
+        let gi = a.create_group(0).unwrap();
+        let c1 = b.join_external(&gi, 1).unwrap();
+        a.handle(&c1, 1).unwrap();
+        let (e1, m1) = a.seal_chat(b"privet").unwrap();
+        let o = b.open_chat(&m1).unwrap();
+        assert_eq!(
+            (o.kind, o.epoch, o.payload.as_slice()),
+            (ChatKind::Message, e1, &b"privet"[..])
+        );
+        assert_eq!(o.sender.device_name, "a");
+        // Подмена байта — не расшифровывается.
+        let mut bad = m1.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(b.open_chat(&bad).is_err());
+
+        // Входит c: после этого все в новой эпохе; старое сообщение a всё ещё читается у b.
+        let mut c = Member::new("c", KeyPolicy::default());
+        let gi = b.group_info().unwrap();
+        let c2 = c.join_external(&gi, 2).unwrap();
+        a.handle(&c2, 2).unwrap();
+        b.handle(&c2, 2).unwrap();
+        assert_eq!(b.open_chat(&m1).unwrap().payload, b"privet");
+        // c старое не читает, пока не получит ключи истории от участника.
+        assert!(matches!(c.open_chat(&m1), Err(RoomError::NoKey(_))));
+        let hk = a.seal_history_keys(2).unwrap();
+        let o = c.open_chat(&hk).unwrap();
+        assert_eq!(o.kind, ChatKind::HistoryKeys);
+        assert_eq!(c.open_chat(&m1).unwrap().payload, b"privet");
+
+        // b уходит: новое сообщение он не прочтёт.
+        let leaf = a.leaf_of_device(&b.device_key().unwrap()).unwrap();
+        let (commit, _) = a.commit_remove(leaf).unwrap();
+        a.confirm_commit(3).unwrap();
+        c.handle(&commit, 3).unwrap();
+        let (_, m3) = c.seal_chat(b"bez b").unwrap();
+        assert_eq!(a.open_chat(&m3).unwrap().payload, b"bez b");
+        assert!(b.open_chat(&m3).is_err());
+
+        // Через 25 ч ключи прошлых эпох стёрты (у c — и импортированные).
+        let later = 3 + CHAT_KEY_TTL_MS + 1;
+        a.tick(later);
+        c.tick(later);
+        assert!(matches!(a.open_chat(&m1), Err(RoomError::NoKey(_))));
+        assert!(matches!(c.open_chat(&m1), Err(RoomError::NoKey(_))));
+        // Текущая эпоха остаётся.
+        assert_eq!(a.open_chat(&m3).unwrap().payload, b"bez b");
+    }
 
     /// Комната на 32 устройства по схеме сервера (5b-2): создание без внешнего отправителя,
     /// входы по External Commit, удаление назначенным участником. GroupInfo и Commit должны
@@ -843,5 +949,212 @@ mod tests {
             bob.join_external(&gi, now()),
             Err(RoomError::Untrusted(_))
         ));
+    }
+}
+
+fn chat_aad(group_id: &[u8], epoch: u64) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(group_id.len() + 9);
+    aad.push(CHAT_VERSION);
+    aad.extend_from_slice(group_id);
+    aad.extend_from_slice(&epoch.to_be_bytes());
+    aad
+}
+
+fn chat_signed(group_id: &[u8], epoch: u64, kind: u8, payload: &[u8]) -> Vec<u8> {
+    let mut m = CHAT_SIG_CONTEXT.to_vec();
+    m.extend_from_slice(&(group_id.len() as u32).to_be_bytes());
+    m.extend_from_slice(group_id);
+    m.extend_from_slice(&epoch.to_be_bytes());
+    m.push(kind);
+    m.extend_from_slice(payload);
+    m
+}
+
+/// Чат комнаты (этап 6a): сообщение шифруется ключом эпохи (MLS-Exporter, XChaCha20-Poly1305)
+/// и подписывается ключом MLS устройства-автора. Сервер хранит шифртекст 24 ч и не может его
+/// прочитать; ключи эпох хранятся у клиента 24 ч, поэтому сообщения за это время читаются и
+/// после смены эпохи. Новый участник получает ключи прошлых эпох от участника комнаты
+/// ([`Member::seal_history_keys`]) — так он видит историю за 24 ч, но не раньше своего допуска
+/// в комнату кем-то из её участников.
+///
+/// Формат: `[версия 1][эпоха u64][nonce 24][шифртекст(вид 1 | ключ MLS 32 | подпись 64 | данные)]`.
+impl Member {
+    /// Зашифровать сообщение чата ключом текущей эпохи. Возвращает (эпоха, байты для сервера).
+    pub fn seal_chat(&self, payload: &[u8]) -> Result<(u64, Vec<u8>), RoomError> {
+        self.seal(ChatKind::Message, payload)
+    }
+
+    fn seal(&self, kind: ChatKind, payload: &[u8]) -> Result<(u64, Vec<u8>), RoomError> {
+        use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+        use openmls_traits::signatures::Signer;
+        let g = self.group.as_ref().ok_or(RoomError::NoGroup)?;
+        let epoch = g.epoch().as_u64();
+        let key = self.chat_keys.get(&epoch).ok_or(RoomError::NoKey(epoch))?;
+        let gid = g.group_id().as_slice().to_vec();
+        let sig = self
+            .signer
+            .sign(&chat_signed(&gid, epoch, kind as u8, payload))
+            .map_err(mls)?;
+        let public = self.signer.public();
+        if public.len() != 32 || sig.len() != 64 {
+            return Err(RoomError::Mls("unexpected signature scheme".into()));
+        }
+        let mut inner = Vec::with_capacity(1 + 32 + 64 + payload.len());
+        inner.push(kind as u8);
+        inner.extend_from_slice(public);
+        inner.extend_from_slice(&sig);
+        inner.extend_from_slice(payload);
+        let mut nonce = [0u8; 24];
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut nonce);
+        let cipher = chacha20poly1305::XChaCha20Poly1305::new(key.key.as_ref().into());
+        let aad = chat_aad(&gid, epoch);
+        let ct = cipher
+            .encrypt(
+                (&nonce).into(),
+                Payload {
+                    msg: &inner,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| RoomError::Mls("chat encrypt".into()))?;
+        let mut out = Vec::with_capacity(1 + 8 + 24 + ct.len());
+        out.push(CHAT_VERSION);
+        out.extend_from_slice(&epoch.to_be_bytes());
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&ct);
+        Ok((epoch, out))
+    }
+
+    /// Расшифровать и проверить автора. Сообщение с ключами истории импортируется сразу.
+    pub fn open_chat(&mut self, data: &[u8]) -> Result<ChatOpened, RoomError> {
+        use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+        let bad = || RoomError::Untrusted("malformed chat message".into());
+        if data.len() < 1 + 8 + 24 + 16 || data[0] != CHAT_VERSION {
+            return Err(bad());
+        }
+        let epoch = u64::from_be_bytes(data[1..9].try_into().unwrap());
+        let nonce: [u8; 24] = data[9..33].try_into().unwrap();
+        let g = self.group.as_ref().ok_or(RoomError::NoGroup)?;
+        let gid = g.group_id().as_slice().to_vec();
+        let key = self.chat_keys.get(&epoch).ok_or(RoomError::NoKey(epoch))?;
+        let cipher = chacha20poly1305::XChaCha20Poly1305::new(key.key.as_ref().into());
+        let aad = chat_aad(&gid, epoch);
+        let inner = cipher
+            .decrypt(
+                (&nonce).into(),
+                Payload {
+                    msg: &data[33..],
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| RoomError::Untrusted("chat message does not decrypt".into()))?;
+        if inner.len() < 1 + 32 + 64 {
+            return Err(bad());
+        }
+        let kind = match inner[0] {
+            1 => ChatKind::Message,
+            2 => ChatKind::HistoryKeys,
+            _ => return Err(bad()),
+        };
+        let public: [u8; 32] = inner[1..33].try_into().unwrap();
+        let sig = ed25519_dalek::Signature::from_bytes(inner[33..97].try_into().unwrap());
+        let payload = inner[97..].to_vec();
+        // Автор — только устройство с проверенным сертификатом, которое видели в группе.
+        let sender = self
+            .known_certs
+            .get(public.as_slice())
+            .cloned()
+            .ok_or_else(|| RoomError::Untrusted("unknown chat sender".into()))?;
+        ed25519_dalek::VerifyingKey::from_bytes(&public)
+            .and_then(|vk| vk.verify_strict(&chat_signed(&gid, epoch, inner[0], &payload), &sig))
+            .map_err(|_| RoomError::Untrusted("chat signature is invalid".into()))?;
+        if kind == ChatKind::HistoryKeys {
+            self.import_history_keys(&payload)?;
+        }
+        Ok(ChatOpened {
+            kind,
+            epoch,
+            payload,
+            sender,
+        })
+    }
+
+    /// Ключи эпох за последние 24 ч (и сертификаты их участников) — для нового участника.
+    /// Шифруется ключом текущей эпохи, которую новичок уже знает после входа.
+    pub fn seal_history_keys(&self, now: u64) -> Result<Vec<u8>, RoomError> {
+        let mut p = Vec::new();
+        let keys: Vec<_> = self
+            .chat_keys
+            .iter()
+            .filter(|(_, k)| now < k.since + CHAT_KEY_TTL_MS)
+            .collect();
+        p.extend_from_slice(&(keys.len() as u32).to_be_bytes());
+        for (e, k) in keys {
+            p.extend_from_slice(&e.to_be_bytes());
+            // Возраст ключа: у новичка он истечёт тогда же, когда и у нас.
+            p.extend_from_slice(&now.saturating_sub(k.since).to_be_bytes());
+            p.extend_from_slice(k.key.as_ref());
+        }
+        // Сертификаты тех, кто мог писать в эти эпохи (их подписи новичок должен проверить).
+        let certs: Vec<Vec<u8>> = self.known_certs.values().map(|c| c.to_bytes()).collect();
+        p.extend_from_slice(&(certs.len() as u32).to_be_bytes());
+        for c in certs {
+            p.extend_from_slice(&(c.len() as u32).to_be_bytes());
+            p.extend_from_slice(&c);
+        }
+        Ok(self.seal(ChatKind::HistoryKeys, &p)?.1)
+    }
+
+    fn import_history_keys(&mut self, p: &[u8]) -> Result<(), RoomError> {
+        let bad = || RoomError::Untrusted("malformed history keys".into());
+        let take = |p: &mut &[u8], n: usize| -> Result<Vec<u8>, RoomError> {
+            if p.len() < n {
+                return Err(bad());
+            }
+            let (a, b) = p.split_at(n);
+            *p = b;
+            Ok(a.to_vec())
+        };
+        let mut cur = p;
+        let n = u32::from_be_bytes(take(&mut cur, 4)?.try_into().unwrap()) as usize;
+        if n > 100_000 {
+            return Err(bad());
+        }
+        let mut keys = Vec::with_capacity(n);
+        for _ in 0..n {
+            let e = u64::from_be_bytes(take(&mut cur, 8)?.try_into().unwrap());
+            let age = u64::from_be_bytes(take(&mut cur, 8)?.try_into().unwrap());
+            let mut key = zeroize::Zeroizing::new([0u8; 32]);
+            key.copy_from_slice(&take(&mut cur, 32)?);
+            keys.push((e, age, key));
+        }
+        let m = u32::from_be_bytes(take(&mut cur, 4)?.try_into().unwrap()) as usize;
+        if m > 10_000 {
+            return Err(bad());
+        }
+        let mut certs = Vec::with_capacity(m);
+        for _ in 0..m {
+            let len = u32::from_be_bytes(take(&mut cur, 4)?.try_into().unwrap()) as usize;
+            let c = DeviceCert::from_bytes(&take(&mut cur, len)?).map_err(|_| bad())?;
+            // Те же проверки, что и для участников группы.
+            if c.verify(&c.account_key).is_ok() && (self.verifier)(&c) {
+                certs.push(c);
+            }
+        }
+        // Свои ключи эпох не перезаписываем: импорт только добавляет отсутствующие.
+        // «Сейчас» у получателя — момент его последней эпохи (он только что вошёл).
+        let now = self.chat_keys.values().map(|k| k.since).max().unwrap_or(0);
+        for (e, age, key) in keys {
+            self.chat_keys.entry(e).or_insert(ChatKey {
+                key,
+                since: now.saturating_sub(age),
+            });
+        }
+        for c in certs {
+            self.known_certs
+                .entry(c.mls_signature_key.clone())
+                .or_insert(c);
+        }
+        Ok(())
     }
 }
