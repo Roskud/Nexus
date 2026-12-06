@@ -331,3 +331,158 @@ async fn message_rate_limit() {
     }
     assert!(closed);
 }
+
+/// Этап 4d по сети: регистрация с ключами из фразы → сертификат A → вход B паролем →
+/// запрос подключения → A сверяет код и одобряет → B получает ключи аккаунта.
+#[tokio::test]
+async fn device_linking_over_network() {
+    use nexus_crypto::device::DeviceCert;
+    use nexus_crypto::identity::RecoveryPhrase;
+    use nexus_crypto::link::{LinkApproval, LinkRequest, PendingDevice, approve};
+    use nexus_proto::{AccountRef, ApproveLink, DeviceCertMsg, LinkRequestMsg};
+
+    let s = start(GatewayLimits::default()).await;
+    let keys = RecoveryPhrase::generate().derive();
+    let dev_a = key();
+
+    // Регистрация A с настоящими ключами аккаунта.
+    let mut c = connect(&s.pin).await.unwrap();
+    c.request(hello()).await.unwrap();
+    let S::RegisterStarted(d) = c
+        .request(C::RegisterStart(RegisterStart {
+            username: "lena".into(),
+            password: "correct horse battery".into(),
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let BotReply::Code(code) = s.auth.telegram_start(&d.start_token, 77).await.unwrap() else {
+        panic!()
+    };
+    c.request(C::RegisterVerifyCode(RegisterVerifyCode {
+        draft_id: d.draft_id,
+        start_token: d.start_token.clone(),
+        code,
+    }))
+    .await
+    .unwrap();
+    let S::Session(sa) = c
+        .request(C::RegisterComplete(RegisterComplete {
+            draft_id: d.draft_id,
+            start_token: d.start_token,
+            account_key: keys.account_public().to_vec(),
+            recovery_key: keys.recovery_public().to_vec(),
+            device: Some(dev(&dev_a, b"hw-lena-a")),
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let (mut a, r) = resume(&s, &sa.token, &dev_a).await;
+    assert!(matches!(r, S::Authenticated(_)));
+    let cert_a = DeviceCert::issue(
+        &keys.account,
+        dev_a.verifying_key().to_bytes(),
+        vec![1; 32],
+        "Тестовый ПК",
+        1,
+    );
+    let r = a
+        .request(C::PublishDeviceCert(DeviceCertMsg {
+            cert: cert_a.to_bytes(),
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(r, S::Ok(_)), "{r:?}");
+
+    // B: вход паролем с другого ПК, запрос подключения.
+    let dev_b = key();
+    let mut cb = connect(&s.pin).await.unwrap();
+    cb.request(hello()).await.unwrap();
+    let S::Session(sb) = cb
+        .request(C::Login(Login {
+            username: "lena".into(),
+            password: "correct horse battery".into(),
+            device: Some(dev(&dev_b, b"hw-lena-b")),
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let (mut b, r) = resume(&s, &sb.token, &dev_b).await;
+    assert!(matches!(r, S::Authenticated(_)));
+    let pending = PendingDevice::new(dev_b.clone(), vec![2; 32], "Ноутбук").unwrap();
+    assert!(matches!(
+        b.request(C::SubmitLinkRequest(LinkRequestMsg {
+            request: pending.request().to_bytes()
+        }))
+        .await
+        .unwrap(),
+        S::Ok(_)
+    ));
+    // Неподтверждённое B не видит запросов.
+    assert_eq!(
+        err_code(&b.request(C::ListLinkRequests(Empty {})).await.unwrap()),
+        "device_not_trusted"
+    );
+
+    // A: список, сверка кода, одобрение.
+    let S::LinkRequests(list) = a.request(C::ListLinkRequests(Empty {})).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(list.items.len(), 1);
+    let req = LinkRequest::from_bytes(&list.items[0].request).unwrap();
+    assert_eq!(
+        req.code(),
+        pending.code(),
+        "codes on both screens must match"
+    );
+    let ap = approve(&keys.account, &keys.archive, &req, 2).unwrap();
+    let r = a
+        .request(C::ApproveLink(ApproveLink {
+            device_id: list.items[0].device_id,
+            cert: ap.cert.to_bytes(),
+            approval: ap.to_bytes(),
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(r, S::Ok(_)), "{r:?}");
+
+    // B: забирает пакет и получает ключи аккаунта.
+    let S::LinkApproval(m) = b.request(C::TakeLinkApproval(Empty {})).await.unwrap() else {
+        panic!()
+    };
+    let linked = pending
+        .accept(&LinkApproval::from_bytes(&m.approval).unwrap())
+        .unwrap();
+    assert_eq!(
+        linked.account.verifying_key().to_bytes(),
+        keys.account_public()
+    );
+    let S::LinkApproval(m) = b.request(C::TakeLinkApproval(Empty {})).await.unwrap() else {
+        panic!()
+    };
+    assert!(m.approval.is_empty(), "approval is delivered only once");
+
+    // Собеседник получает оба сертификата и проверяет их сам.
+    let S::AccountCerts(certs) = a
+        .request(C::GetAccountCerts(AccountRef {
+            account_id: sa.account_id,
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(certs.certs.len(), 2);
+    for e in certs.certs {
+        DeviceCert::from_bytes(&e.cert)
+            .unwrap()
+            .verify(&keys.account_public())
+            .unwrap();
+    }
+}

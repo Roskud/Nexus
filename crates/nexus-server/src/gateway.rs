@@ -344,6 +344,76 @@ impl Gateway {
                 }
                 _ => return unauth(id),
             },
+            C::PublishDeviceCert(m) => match st.authed {
+                Some(a) => self
+                    .auth
+                    .publish_own_cert(a, m.cert)
+                    .await
+                    .map(|_| S::Ok(Empty {})),
+                None => return unauth(id),
+            },
+            C::SubmitLinkRequest(m) => match st.authed {
+                Some(a) => self
+                    .auth
+                    .submit_link_request(a, m.request)
+                    .await
+                    .map(|_| S::Ok(Empty {})),
+                None => return unauth(id),
+            },
+            C::ListLinkRequests(_) => match st.authed {
+                Some(a) => self.auth.pending_links(a).await.map(|v| {
+                    S::LinkRequests(nexus_proto::LinkRequests {
+                        items: v
+                            .into_iter()
+                            .map(|p| nexus_proto::PendingLink {
+                                device_id: p.device_id,
+                                device_name: p.device_name,
+                                request: p.request,
+                                created_at: p.created_at,
+                            })
+                            .collect(),
+                    })
+                }),
+                None => return unauth(id),
+            },
+            C::ApproveLink(m) => match st.authed {
+                Some(a) => self
+                    .auth
+                    .approve_link(a, m.device_id, m.cert, m.approval)
+                    .await
+                    .map(|_| S::Ok(Empty {})),
+                None => return unauth(id),
+            },
+            C::RejectLink(m) => match st.authed {
+                Some(a) => self
+                    .auth
+                    .reject_link(a, m.device_id)
+                    .await
+                    .map(|_| S::Ok(Empty {})),
+                None => return unauth(id),
+            },
+            C::TakeLinkApproval(_) => match st.authed {
+                Some(a) => self.auth.take_link_approval(a).await.map(|ap| {
+                    S::LinkApproval(nexus_proto::LinkApprovalMsg {
+                        approval: ap.unwrap_or_default(),
+                    })
+                }),
+                None => return unauth(id),
+            },
+            C::GetAccountCerts(m) => match st.authed {
+                Some(_) => self.auth.account_certs(m.account_id).await.map(|v| {
+                    S::AccountCerts(nexus_proto::AccountCerts {
+                        certs: v
+                            .into_iter()
+                            .map(|c| nexus_proto::DeviceCertEntry {
+                                device_id: c.device_id,
+                                cert: c.cert,
+                            })
+                            .collect(),
+                    })
+                }),
+                None => return unauth(id),
+            },
             C::RevokeAllSessions(_) => match st.authed {
                 Some(a) => {
                     st.close = true;

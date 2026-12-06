@@ -26,7 +26,7 @@ pub struct ClientMsg {
     pub request_id: u64,
     #[prost(
         oneof = "client_msg::Body",
-        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20"
+        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27"
     )]
     pub body: Option<client_msg::Body>,
 }
@@ -58,6 +58,22 @@ pub mod client_msg {
         RevokeAllSessions(Empty),
         #[prost(message, tag = "20")]
         Ping(Empty),
+        /// Опубликовать сертификат своего устройства (после регистрации или ввода фразы).
+        #[prost(message, tag = "21")]
+        PublishDeviceCert(DeviceCertMsg),
+        /// Новое устройство просит подключения (запрос — открытые ключи, см. nexus-crypto::link).
+        #[prost(message, tag = "22")]
+        SubmitLinkRequest(LinkRequestMsg),
+        #[prost(message, tag = "23")]
+        ListLinkRequests(Empty),
+        #[prost(message, tag = "24")]
+        ApproveLink(ApproveLink),
+        #[prost(message, tag = "25")]
+        RejectLink(DeviceRef),
+        #[prost(message, tag = "26")]
+        TakeLinkApproval(Empty),
+        #[prost(message, tag = "27")]
+        GetAccountCerts(AccountRef),
     }
 }
 
@@ -65,7 +81,10 @@ pub mod client_msg {
 pub struct ServerMsg {
     #[prost(uint64, tag = "1")]
     pub request_id: u64,
-    #[prost(oneof = "server_msg::Body", tags = "10, 11, 12, 13, 14, 15, 16, 17")]
+    #[prost(
+        oneof = "server_msg::Body",
+        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20"
+    )]
     pub body: Option<server_msg::Body>,
 }
 
@@ -90,7 +109,88 @@ pub mod server_msg {
         Authenticated(Authenticated),
         #[prost(message, tag = "17")]
         Pong(Empty),
+        #[prost(message, tag = "18")]
+        LinkRequests(LinkRequests),
+        /// Ответ старого устройства (пустой `approval` — ещё не одобрено).
+        #[prost(message, tag = "19")]
+        LinkApproval(LinkApprovalMsg),
+        #[prost(message, tag = "20")]
+        AccountCerts(AccountCerts),
     }
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct DeviceCertMsg {
+    #[prost(bytes = "vec", tag = "1")]
+    pub cert: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct LinkRequestMsg {
+    #[prost(bytes = "vec", tag = "1")]
+    pub request: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct PendingLink {
+    #[prost(int64, tag = "1")]
+    pub device_id: i64,
+    #[prost(string, tag = "2")]
+    pub device_name: String,
+    #[prost(bytes = "vec", tag = "3")]
+    pub request: Vec<u8>,
+    #[prost(int64, tag = "4")]
+    pub created_at: i64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct LinkRequests {
+    #[prost(message, repeated, tag = "1")]
+    pub items: Vec<PendingLink>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ApproveLink {
+    #[prost(int64, tag = "1")]
+    pub device_id: i64,
+    /// Сертификат нового устройства (сервер проверяет подпись ключом аккаунта).
+    #[prost(bytes = "vec", tag = "2")]
+    pub cert: Vec<u8>,
+    /// Ключи аккаунта под HPKE нового устройства (сервер не может прочитать).
+    #[prost(bytes = "vec", tag = "3")]
+    pub approval: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct DeviceRef {
+    #[prost(int64, tag = "1")]
+    pub device_id: i64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AccountRef {
+    #[prost(int64, tag = "1")]
+    pub account_id: i64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct LinkApprovalMsg {
+    #[prost(bytes = "vec", tag = "1")]
+    pub approval: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct DeviceCertEntry {
+    #[prost(int64, tag = "1")]
+    pub device_id: i64,
+    #[prost(bytes = "vec", tag = "2")]
+    pub cert: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AccountCerts {
+    #[prost(message, repeated, tag = "1")]
+    pub certs: Vec<DeviceCertEntry>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -282,6 +382,54 @@ impl ServerMsg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Каждый вариант тела должен переживать кодирование: ловит забытый номер в `tags = "..."`.
+    #[test]
+    fn every_body_variant_roundtrips() {
+        use client_msg::Body as C;
+        use server_msg::Body as S;
+        let clients = vec![
+            C::Hello(Hello::default()),
+            C::RegisterStart(RegisterStart::default()),
+            C::RegisterVerifyCode(RegisterVerifyCode::default()),
+            C::RegisterComplete(RegisterComplete::default()),
+            C::Login(Login::default()),
+            C::Resume(Resume::default()),
+            C::Prove(Prove::default()),
+            C::ResetPassword(ResetPassword::default()),
+            C::Logout(Empty {}),
+            C::RevokeAllSessions(Empty {}),
+            C::Ping(Empty {}),
+            C::PublishDeviceCert(DeviceCertMsg::default()),
+            C::SubmitLinkRequest(LinkRequestMsg::default()),
+            C::ListLinkRequests(Empty {}),
+            C::ApproveLink(ApproveLink::default()),
+            C::RejectLink(DeviceRef::default()),
+            C::TakeLinkApproval(Empty {}),
+            C::GetAccountCerts(AccountRef::default()),
+        ];
+        for b in clients {
+            let m = ClientMsg::new(1, b);
+            assert_eq!(ClientMsg::decode(m.encode_to_vec().as_slice()).unwrap(), m);
+        }
+        let servers = vec![
+            S::HelloOk(HelloOk::default()),
+            S::Error(Error::default()),
+            S::Ok(Empty {}),
+            S::RegisterStarted(RegisterStarted::default()),
+            S::Session(Session::default()),
+            S::Challenge(Challenge::default()),
+            S::Authenticated(Authenticated::default()),
+            S::Pong(Empty {}),
+            S::LinkRequests(LinkRequests::default()),
+            S::LinkApproval(LinkApprovalMsg::default()),
+            S::AccountCerts(AccountCerts::default()),
+        ];
+        for b in servers {
+            let m = ServerMsg::new(1, b);
+            assert_eq!(ServerMsg::decode(m.encode_to_vec().as_slice()).unwrap(), m);
+        }
+    }
 
     #[test]
     fn roundtrip_and_unknown_fields() {
