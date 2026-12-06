@@ -11,3 +11,19 @@ nexus-common = { path = "../nexus-common" }
 nexus-proto = { path = "../nexus-proto" }
 nexus-rtp = { path = "../nexus-rtp" }
 nexus-sfu = { path = "../nexus-sfu" }
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "net", "signal", "io-util"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+argon2 = { version = "0.5", features = ["std"] }
+ed25519-dalek = "2"
+sha2 = "0.10"
+hmac = "0.12"
+subtle = "2"
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+thiserror = "2"
+tracing = "0.1"
+hex = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
