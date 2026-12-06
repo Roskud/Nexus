@@ -7,6 +7,8 @@
 //! * Временные комнаты удаляются через 4 дня без посетителей; при удалении аккаунта владельца
 //!   его комната удаляется (каскад в БД).
 //! * Кто в какой комнате — в памяти сервера (служебные метаданные).
+//! * Разделы («Общение», «Counter-Strike»...) и порядок комнат задают администраторы; лимит
+//!   участников — владелец комнаты или администратор (администраторы и владелец входят сверх лимита).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -35,6 +37,12 @@ pub enum RoomError {
     WrongPassword,
     #[error("у этого пользователя уже есть комната")]
     TargetOwnsRoom,
+    #[error("комната заполнена")]
+    Full,
+    #[error("лимит участников: от 0 (без лимита) до {MAX_MEMBERS_LIMIT}")]
+    BadLimit,
+    #[error("название раздела: до 48 символов")]
+    BadCategory,
     #[error("внутренняя ошибка")]
     Db(#[from] DbError),
 }
@@ -73,6 +81,19 @@ pub struct RoomView {
     /// Скрыто для приватной комнаты, если пользователь не внутри и не администратор.
     pub owner_id: Option<i64>,
     pub members: Option<Vec<i64>>,
+    pub category: String,
+    pub position: i32,
+    pub max_members: u32,
+    /// Сколько человек внутри (разных аккаунтов).
+    pub member_count: u32,
+}
+
+/// Раздел, порядок и лимит участников комнаты.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Layout {
+    pub category: String,
+    pub position: i32,
+    pub max_members: u32,
 }
 
 #[derive(Default)]
@@ -91,6 +112,12 @@ pub struct RoomService {
 }
 
 const TEMP_ROOM_TTL_S: i64 = 4 * 86_400;
+pub const MAX_MEMBERS_LIMIT: u32 = 99;
+
+fn valid_category(c: &str) -> Option<String> {
+    let c = c.trim();
+    (c.chars().count() <= 48 && !c.chars().any(char::is_control)).then(|| c.to_string())
+}
 
 fn valid_name(n: &str) -> Option<String> {
     let n = n.trim();
@@ -106,6 +133,15 @@ struct RoomRow {
     owner_id: i64,
     private: bool,
     password_hash: Option<String>,
+    max_members: u32,
+}
+
+/// Число разных аккаунтов в комнате.
+fn distinct_accounts(m: &HashMap<i64, i64>) -> u32 {
+    let mut v: Vec<i64> = m.values().copied().collect();
+    v.sort_unstable();
+    v.dedup();
+    v.len() as u32
 }
 
 impl RoomService {
@@ -137,13 +173,14 @@ impl RoomService {
         self.db
             .read(move |c| {
                 Ok(c.query_row(
-                    "SELECT owner_id, private, password_hash FROM rooms WHERE id = ?1",
+                    "SELECT owner_id, private, password_hash, max_members FROM rooms WHERE id = ?1",
                     [room_id],
                     |r| {
                         Ok(RoomRow {
                             owner_id: r.get(0)?,
                             private: r.get(1)?,
                             password_hash: r.get(2)?,
+                            max_members: r.get(3)?,
                         })
                     },
                 )
@@ -180,11 +217,38 @@ impl RoomService {
         password: Option<&str>,
         persistent: bool,
     ) -> RoomResult<i64> {
+        self.create_with(a, name, private, password, persistent, Layout::default())
+            .await
+    }
+
+    /// Создать комнату с разделом, порядком и лимитом. Раздел и порядок от обычного
+    /// пользователя игнорируются: его комната попадает в пользовательские.
+    pub async fn create_with(
+        &self,
+        a: Authed,
+        name: &str,
+        private: bool,
+        password: Option<&str>,
+        persistent: bool,
+        layout: Layout,
+    ) -> RoomResult<i64> {
         let name = valid_name(name).ok_or(RoomError::BadName)?;
         let role = self.role(a.account_id).await?;
         if persistent && !role.is_admin() {
             return Err(RoomError::PersistentNotAllowed);
         }
+        if layout.max_members > MAX_MEMBERS_LIMIT {
+            return Err(RoomError::BadLimit);
+        }
+        let (category, position) = if role.is_admin() {
+            (
+                valid_category(&layout.category).ok_or(RoomError::BadCategory)?,
+                layout.position,
+            )
+        } else {
+            (String::new(), 0)
+        };
+        let max_members = layout.max_members;
         let hash = match (private, password) {
             (true, Some(p)) if valid_password(p) => Some(self.hasher.hash(p.to_string()).await),
             (true, Some(_)) | (true, None) => return Err(RoomError::BadPassword),
@@ -202,8 +266,8 @@ impl RoomService {
                     }
                 }
                 tx.execute(
-                    "INSERT INTO rooms(name, owner_id, private, password_hash, persistent, created_at, last_active_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-                    params![name, acc, private, hash, persistent, now],
+                    "INSERT INTO rooms(name, owner_id, private, password_hash, persistent, created_at, last_active_at, category, position, max_members) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9)",
+                    params![name, acc, private, hash, persistent, now, category, position, max_members],
                 )?;
                 Ok(Ok(tx.last_insert_rowid()))
             })
@@ -213,11 +277,12 @@ impl RoomService {
     /// Список комнат: у приватной, где пользователь не находится, видно только название.
     pub async fn list(&self, a: Authed) -> RoomResult<Vec<RoomView>> {
         let role = self.role(a.account_id).await?;
-        let rows: Vec<(i64, String, bool, bool, i64)> = self
+        type Row = (i64, String, bool, bool, i64, String, i32, u32);
+        let rows: Vec<Row> = self
             .db
             .read(|c| {
-                let mut st = c.prepare("SELECT id, name, private, persistent, owner_id FROM rooms ORDER BY persistent DESC, id")?;
-                let v = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<Result<Vec<_>, _>>()?;
+                let mut st = c.prepare("SELECT id, name, private, persistent, owner_id, category, position, max_members FROM rooms ORDER BY persistent DESC, position, id")?;
+                let v = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?.collect::<Result<Vec<_>, _>>()?;
                 Ok(v)
             })
             .await?;
@@ -225,24 +290,30 @@ impl RoomService {
         let mine = p.device_room.get(&a.device_id).copied();
         Ok(rows
             .into_iter()
-            .map(|(id, name, private, persistent, owner)| {
-                let visible =
-                    !private || role.is_admin() || mine == Some(id) || owner == a.account_id;
-                let members = p.rooms.get(&id).map(|m| {
-                    let mut v: Vec<i64> = m.values().copied().collect();
-                    v.sort_unstable();
-                    v.dedup();
-                    v
-                });
-                RoomView {
-                    id,
-                    name,
-                    private,
-                    persistent,
-                    owner_id: visible.then_some(owner),
-                    members: visible.then(|| members.unwrap_or_default()),
-                }
-            })
+            .map(
+                |(id, name, private, persistent, owner, category, position, max_members)| {
+                    let visible =
+                        !private || role.is_admin() || mine == Some(id) || owner == a.account_id;
+                    let members = p.rooms.get(&id).map(|m| {
+                        let mut v: Vec<i64> = m.values().copied().collect();
+                        v.sort_unstable();
+                        v.dedup();
+                        v
+                    });
+                    RoomView {
+                        id,
+                        name,
+                        private,
+                        persistent,
+                        owner_id: visible.then_some(owner),
+                        member_count: p.rooms.get(&id).map_or(0, distinct_accounts),
+                        members: visible.then(|| members.unwrap_or_default()),
+                        category,
+                        position,
+                        max_members,
+                    }
+                },
+            )
             .collect())
     }
 
@@ -299,6 +370,71 @@ impl RoomService {
             self.audit(a.account_id, "room.update", room_id).await?;
         }
         Ok(())
+    }
+
+    /// Раздел и порядок (только администраторы), лимит участников (владелец или администратор).
+    pub async fn update_layout(
+        &self,
+        a: Authed,
+        room_id: i64,
+        category: Option<&str>,
+        position: Option<i32>,
+        max_members: Option<u32>,
+    ) -> RoomResult<()> {
+        if category.is_none() && position.is_none() && max_members.is_none() {
+            return Ok(());
+        }
+        let row = self.row(room_id).await?;
+        let role = self.role(a.account_id).await?;
+        let owner = row.owner_id == a.account_id;
+        if (category.is_some() || position.is_some()) && !role.is_admin() {
+            return Err(RoomError::Forbidden);
+        }
+        if !owner && !role.is_admin() {
+            return Err(RoomError::Forbidden);
+        }
+        if max_members.is_some_and(|m| m > MAX_MEMBERS_LIMIT) {
+            return Err(RoomError::BadLimit);
+        }
+        let category = match category {
+            Some(c) => Some(valid_category(c).ok_or(RoomError::BadCategory)?),
+            None => None,
+        };
+        self.db
+            .write(move |tx| {
+                if let Some(c) = category {
+                    tx.execute(
+                        "UPDATE rooms SET category = ?1 WHERE id = ?2",
+                        params![c, room_id],
+                    )?;
+                }
+                if let Some(p) = position {
+                    tx.execute(
+                        "UPDATE rooms SET position = ?1 WHERE id = ?2",
+                        params![p, room_id],
+                    )?;
+                }
+                if let Some(m) = max_members {
+                    tx.execute(
+                        "UPDATE rooms SET max_members = ?1 WHERE id = ?2",
+                        params![m, room_id],
+                    )?;
+                }
+                Ok(())
+            })
+            .await?;
+        if !owner {
+            self.audit(a.account_id, "room.update", room_id).await?;
+        }
+        Ok(())
+    }
+
+    /// Число зарегистрированных аккаунтов (для счётчика «в сети / всего»).
+    pub async fn account_count(&self) -> RoomResult<u32> {
+        Ok(self
+            .db
+            .read(|c| Ok(c.query_row("SELECT count(*) FROM accounts", [], |r| r.get(0))?))
+            .await?)
     }
 
     /// Передать комнату другому пользователю (владелец комнаты или администратор).
@@ -364,16 +500,25 @@ impl RoomService {
         password: Option<&str>,
     ) -> RoomResult<Option<i64>> {
         let row = self.row(room_id).await?;
-        if row.private && row.owner_id != a.account_id {
-            let role = self.role(a.account_id).await?;
-            if !role.is_admin() {
-                let ok = match (password, row.password_hash) {
-                    (Some(p), Some(h)) => self.hasher.verify(p.to_string(), h).await,
-                    _ => false,
-                };
-                if !ok {
-                    return Err(RoomError::WrongPassword);
-                }
+        let owner = row.owner_id == a.account_id;
+        let admin = !owner && self.role(a.account_id).await?.is_admin();
+        if row.max_members > 0 && !owner && !admin {
+            let p = self.presence.lock().unwrap();
+            let full = p.rooms.get(&room_id).is_some_and(|m| {
+                !m.values().any(|&acc| acc == a.account_id)
+                    && distinct_accounts(m) >= row.max_members
+            });
+            if full {
+                return Err(RoomError::Full);
+            }
+        }
+        if row.private && !owner && !admin {
+            let ok = match (password, row.password_hash) {
+                (Some(p), Some(h)) => self.hasher.verify(p.to_string(), h).await,
+                _ => false,
+            };
+            if !ok {
+                return Err(RoomError::WrongPassword);
             }
         }
         let now = self.clock.now();
@@ -688,6 +833,90 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(n, 1);
+    }
+
+    #[tokio::test]
+    async fn sections_order_and_member_limit() {
+        let e = env();
+        let (alice, bob, carol, admin) = (
+            user(&e, "alice", "member").await,
+            user(&e, "bob", "member").await,
+            user(&e, "carol", "member").await,
+            user(&e, "root", "admin").await,
+        );
+        let layout = |c: &str, p, m| Layout {
+            category: c.into(),
+            position: p,
+            max_members: m,
+        };
+        let cs = e
+            .svc
+            .create_with(
+                admin,
+                "CS [2]",
+                false,
+                None,
+                true,
+                layout("Counter-Strike", 20, 2),
+            )
+            .await
+            .unwrap();
+        e.svc
+            .create_with(admin, "Общая", false, None, true, layout("Общение", 10, 0))
+            .await
+            .unwrap();
+        // Обычный пользователь не выбирает раздел: его комната — в пользовательских.
+        let own = e
+            .svc
+            .create_with(alice, "Моя", false, None, false, layout("Общение", -5, 3))
+            .await
+            .unwrap();
+        let v = e.svc.list(bob).await.unwrap();
+        let order: Vec<(&str, &str)> = v
+            .iter()
+            .map(|r| (r.category.as_str(), r.name.as_str()))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                ("Общение", "Общая"),
+                ("Counter-Strike", "CS [2]"),
+                ("", "Моя")
+            ]
+        );
+        assert_eq!(v[2].max_members, 3);
+        // Владелец меняет лимит, но не раздел.
+        assert!(matches!(
+            e.svc
+                .update_layout(alice, own, Some("VIP"), None, None)
+                .await,
+            Err(RoomError::Forbidden)
+        ));
+        e.svc
+            .update_layout(alice, own, None, None, Some(5))
+            .await
+            .unwrap();
+        assert!(matches!(
+            e.svc
+                .update_layout(alice, own, None, None, Some(1000))
+                .await,
+            Err(RoomError::BadLimit)
+        ));
+        // Лимит 2: третий не входит, повторный вход того же — можно, администратор — сверх лимита.
+        e.svc.join(alice, cs, None).await.unwrap();
+        e.svc.join(bob, cs, None).await.unwrap();
+        assert!(matches!(
+            e.svc.join(carol, cs, None).await,
+            Err(RoomError::Full)
+        ));
+        e.svc.join(bob, cs, None).await.unwrap();
+        e.svc.join(admin, cs, None).await.unwrap();
+        let v = e.svc.list(carol).await.unwrap();
+        assert_eq!(v.iter().find(|r| r.id == cs).unwrap().member_count, 3);
+        e.svc.leave(bob.device_id);
+        e.svc.leave(admin.device_id);
+        e.svc.join(carol, cs, None).await.unwrap();
+        assert_eq!(e.svc.account_count().await.unwrap(), 4);
     }
 
     #[tokio::test]

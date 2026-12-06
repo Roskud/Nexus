@@ -131,6 +131,12 @@ pub const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX rooms_by_owner ON rooms(owner_id);
     "#,
+    // v4: разделы, порядок и лимит участников (как в привычном списке каналов).
+    r#"
+    ALTER TABLE rooms ADD COLUMN category TEXT NOT NULL DEFAULT '';      -- раздел («Общение», «Counter-Strike»...); '' — пользовательские
+    ALTER TABLE rooms ADD COLUMN position INTEGER NOT NULL DEFAULT 0;    -- порядок внутри раздела и разделов между собой
+    ALTER TABLE rooms ADD COLUMN max_members INTEGER NOT NULL DEFAULT 0; -- 0 — без лимита
+    "#,
 ];
 
 fn configure(conn: &Connection) -> rusqlite::Result<()> {

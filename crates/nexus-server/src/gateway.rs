@@ -277,7 +277,7 @@ impl Gateway {
         loop {
             // Подписка на события после успешного входа по сессии.
             if let (Some(a), None) = (st.authed, &st.events) {
-                let (s, r) = self.hub.register(a.device_id);
+                let (s, r) = self.hub.register(a.device_id, a.account_id);
                 st.events = Some((s, r, a.device_id));
             }
             let next = tokio::select! {
@@ -561,31 +561,45 @@ impl Gateway {
         let r: Result<S, RoomError> = match body {
             C::CreateRoom(m) => {
                 let pw = (!m.password.is_empty()).then_some(m.password.as_str());
+                let layout = crate::rooms::Layout {
+                    category: m.category.clone(),
+                    position: m.position,
+                    max_members: m.max_members,
+                };
                 let r = self
                     .rooms
-                    .create(a, &m.name, m.private, pw, m.persistent)
+                    .create_with(a, &m.name, m.private, pw, m.persistent, layout)
                     .await;
                 if r.is_ok() {
                     self.hub.broadcast(&changed());
                 }
                 r.map(|room_id| S::RoomCreated(nexus_proto::RoomRef { room_id }))
             }
-            C::ListRooms(_) => self.rooms.list(a).await.map(|v| {
-                S::Rooms(nexus_proto::Rooms {
-                    rooms: v
-                        .into_iter()
-                        .map(|r| nexus_proto::RoomInfo {
-                            id: r.id,
-                            name: r.name,
-                            private: r.private,
-                            persistent: r.persistent,
-                            details_hidden: r.owner_id.is_none(),
-                            owner_id: r.owner_id.unwrap_or(0),
-                            members: r.members.unwrap_or_default(),
-                        })
-                        .collect(),
-                })
-            }),
+            C::ListRooms(_) => match self.rooms.account_count().await {
+                Err(e) => Err(e),
+                Ok(accounts) => self.rooms.list(a).await.map(|v| {
+                    S::Rooms(nexus_proto::Rooms {
+                        online: self.hub.online_accounts() as u32,
+                        accounts,
+                        rooms: v
+                            .into_iter()
+                            .map(|r| nexus_proto::RoomInfo {
+                                id: r.id,
+                                name: r.name,
+                                private: r.private,
+                                persistent: r.persistent,
+                                details_hidden: r.owner_id.is_none(),
+                                owner_id: r.owner_id.unwrap_or(0),
+                                members: r.members.unwrap_or_default(),
+                                category: r.category,
+                                position: r.position,
+                                max_members: r.max_members,
+                                member_count: r.member_count,
+                            })
+                            .collect(),
+                    })
+                }),
+            },
             C::JoinRoom(m) => {
                 let pw = (!m.password.is_empty()).then_some(m.password.as_str());
                 match self.rooms.join(a, m.room_id, pw).await {
@@ -624,16 +638,31 @@ impl Gateway {
                 Ok(S::Ok(Empty {}))
             }
             C::UpdateRoom(m) => {
-                let r = self
-                    .rooms
-                    .update(
-                        a,
-                        m.room_id,
-                        m.name.as_deref(),
-                        m.private,
-                        m.password.as_deref(),
-                    )
-                    .await;
+                let mut r = Ok(());
+                if m.name.is_some() || m.private.is_some() || m.password.is_some() {
+                    r = self
+                        .rooms
+                        .update(
+                            a,
+                            m.room_id,
+                            m.name.as_deref(),
+                            m.private,
+                            m.password.as_deref(),
+                        )
+                        .await;
+                }
+                if r.is_ok() {
+                    r = self
+                        .rooms
+                        .update_layout(
+                            a,
+                            m.room_id,
+                            m.category.as_deref(),
+                            m.position,
+                            m.max_members,
+                        )
+                        .await;
+                }
                 if r.is_ok() {
                     self.hub.broadcast(&changed());
                 }
@@ -673,6 +702,9 @@ impl Gateway {
                     RoomError::Forbidden => "forbidden",
                     RoomError::WrongPassword => "room_wrong_password",
                     RoomError::TargetOwnsRoom => "room_target_owns_room",
+                    RoomError::Full => "room_full",
+                    RoomError::BadLimit => "room_bad_limit",
+                    RoomError::BadCategory => "room_bad_category",
                     RoomError::Db(err) => {
                         tracing::error!("db error: {err}");
                         "internal"

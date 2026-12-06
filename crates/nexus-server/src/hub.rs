@@ -12,7 +12,8 @@ pub const QUEUE: usize = 256;
 
 #[derive(Default)]
 pub struct Hub {
-    conns: Mutex<HashMap<i64, mpsc::Sender<ServerMsg>>>,
+    /// устройство → (аккаунт, очередь)
+    conns: Mutex<HashMap<i64, (i64, mpsc::Sender<ServerMsg>)>>,
 }
 
 impl Hub {
@@ -21,16 +22,23 @@ impl Hub {
     }
 
     /// Новое подключение устройства (прежнее подключение того же устройства вытесняется).
-    pub fn register(&self, device_id: i64) -> (mpsc::Sender<ServerMsg>, mpsc::Receiver<ServerMsg>) {
+    pub fn register(
+        &self,
+        device_id: i64,
+        account_id: i64,
+    ) -> (mpsc::Sender<ServerMsg>, mpsc::Receiver<ServerMsg>) {
         let (tx, rx) = mpsc::channel(QUEUE);
-        self.conns.lock().unwrap().insert(device_id, tx.clone());
+        self.conns
+            .lock()
+            .unwrap()
+            .insert(device_id, (account_id, tx.clone()));
         (tx, rx)
     }
 
     /// Снять регистрацию, только если это всё ещё то же подключение.
     pub fn unregister(&self, device_id: i64, mine: &mpsc::Sender<ServerMsg>) {
         let mut m = self.conns.lock().unwrap();
-        if m.get(&device_id).is_some_and(|s| s.same_channel(mine)) {
+        if m.get(&device_id).is_some_and(|(_, s)| s.same_channel(mine)) {
             m.remove(&device_id);
         }
     }
@@ -39,8 +47,22 @@ impl Hub {
         self.conns.lock().unwrap().contains_key(&device_id)
     }
 
+    /// Сколько пользователей в сети (разных аккаунтов), для счётчика «в сети».
+    pub fn online_accounts(&self) -> usize {
+        let m = self.conns.lock().unwrap();
+        let mut v: Vec<i64> = m.values().map(|(a, _)| *a).collect();
+        v.sort_unstable();
+        v.dedup();
+        v.len()
+    }
+
     pub fn send(&self, device_id: i64, msg: ServerMsg) -> bool {
-        let s = self.conns.lock().unwrap().get(&device_id).cloned();
+        let s = self
+            .conns
+            .lock()
+            .unwrap()
+            .get(&device_id)
+            .map(|(_, s)| s.clone());
         match s {
             Some(s) => s.try_send(msg).is_ok(),
             None => false,
@@ -56,8 +78,13 @@ impl Hub {
     }
 
     pub fn broadcast(&self, msg: &ServerMsg) {
-        let all: Vec<mpsc::Sender<ServerMsg>> =
-            self.conns.lock().unwrap().values().cloned().collect();
+        let all: Vec<mpsc::Sender<ServerMsg>> = self
+            .conns
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(_, s)| s.clone())
+            .collect();
         for s in all {
             let _ = s.try_send(msg.clone());
         }

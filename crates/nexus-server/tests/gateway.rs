@@ -513,6 +513,8 @@ async fn rooms_and_events_over_network() {
             private: false,
             password: String::new(),
             persistent: false,
+            max_members: 2,
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -529,6 +531,7 @@ async fn rooms_and_events_over_network() {
             private: false,
             password: String::new(),
             persistent: true,
+            ..Default::default()
         }))
         .await
         .unwrap();
@@ -555,6 +558,12 @@ async fn rooms_and_events_over_network() {
     assert_eq!(list.rooms.len(), 1);
     assert_eq!(list.rooms[0].members.len(), 2);
     assert_eq!(list.rooms[0].owner_id, ida.account_id);
+    assert_eq!(
+        (list.rooms[0].max_members, list.rooms[0].member_count),
+        (2, 2)
+    );
+    // Счётчик «в сети / всего».
+    assert_eq!((list.online, list.accounts), (2, 2));
 
     // Обрыв соединения = выход из комнаты.
     drop(b);

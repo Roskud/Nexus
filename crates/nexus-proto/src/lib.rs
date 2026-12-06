@@ -151,6 +151,14 @@ pub struct CreateRoom {
     pub password: String,
     #[prost(bool, tag = "4")]
     pub persistent: bool,
+    /// Раздел и порядок задают только администраторы; у обычных пользователей игнорируются.
+    #[prost(string, tag = "5")]
+    pub category: String,
+    #[prost(int32, tag = "6")]
+    pub position: i32,
+    /// Лимит участников, 0 — без лимита.
+    #[prost(uint32, tag = "7")]
+    pub max_members: u32,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -171,6 +179,14 @@ pub struct UpdateRoom {
     pub private: Option<bool>,
     #[prost(string, optional, tag = "4")]
     pub password: Option<String>,
+    /// Только администраторы.
+    #[prost(string, optional, tag = "5")]
+    pub category: Option<String>,
+    /// Только администраторы.
+    #[prost(int32, optional, tag = "6")]
+    pub position: Option<i32>,
+    #[prost(uint32, optional, tag = "7")]
+    pub max_members: Option<u32>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -204,12 +220,26 @@ pub struct RoomInfo {
     pub members: Vec<i64>,
     #[prost(bool, tag = "7")]
     pub details_hidden: bool,
+    #[prost(string, tag = "8")]
+    pub category: String,
+    #[prost(int32, tag = "9")]
+    pub position: i32,
+    #[prost(uint32, tag = "10")]
+    pub max_members: u32,
+    /// Сколько человек внутри (видно и для приватной комнаты, как в привычном списке каналов).
+    #[prost(uint32, tag = "11")]
+    pub member_count: u32,
 }
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Rooms {
     #[prost(message, repeated, tag = "1")]
     pub rooms: Vec<RoomInfo>,
+    /// Пользователей в сети / всего зарегистрировано (счётчик «6 / 32»).
+    #[prost(uint32, tag = "2")]
+    pub online: u32,
+    #[prost(uint32, tag = "3")]
+    pub accounts: u32,
 }
 
 #[derive(Clone, PartialEq, Message)]
