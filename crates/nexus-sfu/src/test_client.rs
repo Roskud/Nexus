@@ -36,6 +36,8 @@ pub struct TestClient {
     pub received: Arc<Mutex<Received>>,
     pub connected: Arc<AtomicBool>,
     pub talking: Arc<AtomicBool>,
+    /// Громкость в audio level, дБов (по умолчанию −30).
+    pub level: Arc<std::sync::atomic::AtomicI32>,
     pub sent: Arc<Mutex<u64>>,
     stop: Arc<AtomicBool>,
     join: Option<thread::JoinHandle<()>>,
@@ -80,17 +82,19 @@ impl TestClient {
         let talking = Arc::new(AtomicBool::new(talking));
         let stop = Arc::new(AtomicBool::new(false));
         let sent = Arc::new(Mutex::new(0));
+        let level = Arc::new(std::sync::atomic::AtomicI32::new(-30));
         let join = {
-            let (received, connected, talking, stop, sent) = (
+            let (received, connected, talking, stop, sent, level) = (
                 received.clone(),
                 connected.clone(),
                 talking.clone(),
                 stop.clone(),
                 sent.clone(),
+                level.clone(),
             );
             thread::spawn(move || {
                 run(
-                    id, rtc, socket, send_mid, received, connected, talking, stop, sent,
+                    id, rtc, socket, send_mid, received, connected, talking, stop, sent, level,
                 )
             })
         };
@@ -99,6 +103,7 @@ impl TestClient {
             received,
             connected,
             talking,
+            level,
             sent,
             stop,
             join: Some(join),
@@ -142,6 +147,7 @@ fn run(
     talking: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     sent: Arc<Mutex<u64>>,
+    level: Arc<std::sync::atomic::AtomicI32>,
 ) {
     let local = socket.local_addr().unwrap();
     let mut buf = vec![0u8; 2000];
@@ -207,7 +213,7 @@ fn run(
             payload[12..20].copy_from_slice(&epoch_ns().to_be_bytes());
             if let Some(tx) = rtc.direct_api().stream_tx_by_mid(send_mid, None) {
                 let ext = ExtensionValues {
-                    audio_level: Some(-30),
+                    audio_level: Some(level.load(Ordering::Relaxed) as i8),
                     voice_activity: Some(true),
                     ..Default::default()
                 };

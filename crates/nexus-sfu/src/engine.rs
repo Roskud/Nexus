@@ -29,6 +29,8 @@ pub struct Stats {
     pub tx_packets: u64,
     /// Пакеты, не пересланные кому-то из-за нехватки слотов у получателя.
     pub dropped_no_slot: u64,
+    /// Пакеты говорящих вне «N самых громких».
+    pub dropped_top_n: u64,
 }
 
 #[derive(Default, Clone)]
@@ -68,11 +70,33 @@ struct Engine {
     queue: Vec<Fwd>,
     events: Sender<SfuEvent>,
     stats: Stats,
+    /// «N самых громких» (0 — пересылать всех).
+    top_n: usize,
+    speakers: HashMap<PeerId, Speaker>,
+    /// комната → кому сейчас разрешено говорить
+    allowed: HashMap<i64, Vec<PeerId>>,
+    last_select: Instant,
 }
+
+/// Громкость говорящего по audio level (RFC 6464), сглаженная.
+struct Speaker {
+    room: i64,
+    /// дБов, 0 — громче всего, −127 — тишина
+    level: f32,
+    last: Instant,
+}
+
+/// Пересчёт «N самых громких».
+const SELECT_EVERY: Duration = Duration::from_millis(100);
+/// Говорящий считается активным, пока пакеты идут не реже этого.
+const ACTIVE_FOR: Duration = Duration::from_millis(300);
+/// Преимущество уже выбранных (чтобы состав не дёргался), дБ.
+const HYSTERESIS_DB: f32 = 6.0;
 
 pub(crate) fn run(
     socket: UdpSocket,
     public: SocketAddr,
+    top_n: usize,
     rx: Receiver<Cmd>,
     events: Sender<SfuEvent>,
 ) {
@@ -86,6 +110,10 @@ pub(crate) fn run(
         queue: Vec::new(),
         events,
         stats: Stats::default(),
+        top_n,
+        speakers: HashMap::new(),
+        allowed: HashMap::new(),
+        last_select: Instant::now(),
     };
     let mut buf = vec![0u8; 2000];
     loop {
@@ -173,6 +201,9 @@ impl Engine {
             Cmd::Move { peer, room } => {
                 if self.peers.get(&peer).is_some_and(|p| p.room != room) {
                     self.detach(peer);
+                    for a in self.allowed.values_mut() {
+                        a.retain(|&p| p != peer);
+                    }
                     if let Some(p) = self.peers.get_mut(&peer) {
                         p.room = room;
                     }
@@ -342,6 +373,10 @@ impl Engine {
         while !self.queue.is_empty() {
             let batch = std::mem::take(&mut self.queue);
             for Fwd { room, origin, pkt } in batch {
+                if !self.admit(room, origin, &pkt) {
+                    self.stats.dropped_top_n += 1;
+                    continue;
+                }
                 let targets: Vec<PeerId> = self
                     .peers
                     .iter()
@@ -361,15 +396,105 @@ impl Engine {
         }
     }
 
+    /// Учесть громкость пакета и решить, пересылать ли его (ограничение «N самых громких»).
+    fn admit(&mut self, room: i64, origin: PeerId, pkt: &RtpPacket) -> bool {
+        let now = Instant::now();
+        let ext = &pkt.header.ext_vals;
+        let level = match (ext.voice_activity, ext.audio_level) {
+            (Some(false), _) => -127.0,
+            (_, Some(l)) => l as f32,
+            (_, None) => -60.0,
+        };
+        let sp = self.speakers.entry(origin).or_insert(Speaker {
+            room,
+            level,
+            last: now,
+        });
+        sp.room = room;
+        sp.level = sp.level * 0.8 + level * 0.2;
+        sp.last = now;
+        if self.top_n == 0 {
+            return true;
+        }
+        if now.duration_since(self.last_select) >= SELECT_EVERY {
+            self.select(now);
+        }
+        let allowed = self.allowed.entry(room).or_default();
+        if allowed.contains(&origin) {
+            return true;
+        }
+        // Есть свободное место — без ожидания пересчёта (начало фразы не теряется).
+        if allowed.len() < self.top_n {
+            allowed.push(origin);
+            return true;
+        }
+        false
+    }
+
+    /// Пересчитать, кого слышно в каждой комнате.
+    fn select(&mut self, now: Instant) {
+        self.last_select = now;
+        self.speakers
+            .retain(|_, s| now.duration_since(s.last) < Duration::from_secs(5));
+        let mut by_room: HashMap<i64, Vec<(PeerId, f32)>> = HashMap::new();
+        for (&id, s) in &self.speakers {
+            if now.duration_since(s.last) >= ACTIVE_FOR || s.level <= -100.0 {
+                continue;
+            }
+            let bonus = if self.allowed.get(&s.room).is_some_and(|a| a.contains(&id)) {
+                HYSTERESIS_DB
+            } else {
+                0.0
+            };
+            by_room
+                .entry(s.room)
+                .or_default()
+                .push((id, s.level + bonus));
+        }
+        self.allowed.clear();
+        for (room, mut v) in by_room {
+            v.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            v.truncate(self.top_n);
+            self.allowed
+                .insert(room, v.into_iter().map(|(id, _)| id).collect());
+        }
+    }
+
+    /// Говорящий, которого сейчас не пересылают (его слот можно отдать другому).
+    fn is_idle(&self, room: i64, origin: PeerId, now: Instant) -> bool {
+        let quiet = self
+            .speakers
+            .get(&origin)
+            .is_none_or(|s| now.duration_since(s.last) >= Duration::from_secs(1));
+        let muted_by_top =
+            self.top_n > 0 && !self.allowed.get(&room).is_some_and(|a| a.contains(&origin));
+        quiet || muted_by_top
+    }
+
     fn write(&mut self, to: PeerId, origin: PeerId, pkt: &RtpPacket) -> bool {
+        let now = Instant::now();
+        let p = self.peers.get(&to).expect("peer");
+        let room = p.room;
+        let free = p.slots.iter().position(|s| s.origin.is_none()).or_else(|| {
+            if p.slot_of.contains_key(&origin) {
+                return None;
+            }
+            // Слотов нет: забрать слот у того, кого сейчас не пересылают.
+            p.slots
+                .iter()
+                .position(|s| s.origin.is_some_and(|o| self.is_idle(room, o, now)))
+        });
         let p = self.peers.get_mut(&to).expect("peer");
         let idx = match p.slot_of.get(&origin) {
             Some(&i) => i,
             None => {
-                let Some(i) = p.slots.iter().position(|s| s.origin.is_none()) else {
+                let Some(i) = free else {
                     self.stats.dropped_no_slot += 1;
                     return false;
                 };
+                if let Some(old) = p.slots[i].origin.take() {
+                    p.slot_of.remove(&old);
+                }
                 p.slots[i].origin = Some(origin);
                 p.slots[i].rebase = true;
                 p.slot_of.insert(origin, i);
@@ -463,6 +588,10 @@ impl Engine {
 
     fn remove(&mut self, peer: PeerId) {
         self.free_slots_of(peer);
+        self.speakers.remove(&peer);
+        for a in self.allowed.values_mut() {
+            a.retain(|&p| p != peer);
+        }
         if let Some(mut p) = self.peers.remove(&peer) {
             p.rtc.disconnect();
             self.by_addr.retain(|_, id| *id != peer);

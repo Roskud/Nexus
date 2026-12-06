@@ -55,6 +55,7 @@ async fn start(limits: GatewayLimits) -> Server {
         nexus_sfu::SfuConfig {
             bind: "127.0.0.1:0".parse().unwrap(),
             public: "127.0.0.1:0".parse().unwrap(),
+            voice_top_n: 6,
         },
         ev_tx,
     )

@@ -53,6 +53,8 @@ pub struct SfuConfig {
     pub bind: SocketAddr,
     /// Адрес для ICE-кандидата (внешний IP сервера и медиапорт).
     pub public: SocketAddr,
+    /// «N самых громких»: сколько говорящих одной комнаты пересылать одновременно (0 — всех).
+    pub voice_top_n: usize,
 }
 
 pub(crate) enum Cmd {
@@ -104,7 +106,7 @@ impl SfuHandle {
         };
         let join = thread::Builder::new()
             .name("nexus-sfu".into())
-            .spawn(move || engine::run(socket, public, rx, events))?;
+            .spawn(move || engine::run(socket, public, cfg.voice_top_n, rx, events))?;
         Ok((SfuHandle { cmd: tx, local }, join))
     }
 

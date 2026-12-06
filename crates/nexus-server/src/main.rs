@@ -111,6 +111,7 @@ async fn run(cfg: Config) {
         nexus_sfu::SfuConfig {
             bind: cfg.network.media_listen,
             public: media_public,
+            voice_top_n: cfg.media.voice_top_n as usize,
         },
         sfu_tx,
     )

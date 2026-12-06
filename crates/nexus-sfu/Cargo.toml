@@ -19,3 +19,7 @@ test-client = []
 [dev-dependencies]
 nexus-sfu = { path = ".", features = ["test-client"] }
 tokio = { version = "1", features = ["rt", "macros", "time"] }
+
+[[example]]
+name = "talkers"
+required-features = ["test-client"]
