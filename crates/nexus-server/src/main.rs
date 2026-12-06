@@ -103,6 +103,31 @@ async fn run(cfg: Config) {
     ));
     let gw = Gateway::with_defaults(auth.clone(), clock, GatewayLimits::from_config(&cfg.limits));
     let rooms = gw.rooms().clone();
+    // SFU: отдельный поток медиа на UDP-порту (00-architecture §3.1).
+    let (sfu_tx, sfu_rx) = tokio::sync::mpsc::channel(4096);
+    let media_public =
+        std::net::SocketAddr::new(cfg.network.public_ip, cfg.network.media_listen.port());
+    let (sfu, _sfu_thread) = nexus_sfu::SfuHandle::start(
+        nexus_sfu::SfuConfig {
+            bind: cfg.network.media_listen,
+            public: media_public,
+        },
+        sfu_tx,
+    )
+    .unwrap_or_else(|e| {
+        fatal(
+            1,
+            &format!(
+                "cannot listen on UDP {} (port busy?): {e}",
+                cfg.network.media_listen
+            ),
+        )
+    });
+    let sfu_events = gw.attach_sfu(sfu.clone(), sfu_rx);
+    tracing::info!(
+        "media (UDP) on {}, ICE candidate {media_public}",
+        cfg.network.media_listen
+    );
     tracing::info!(
         "listening on {} (TLS 1.3), server key pin sha256:{}",
         cfg.network.signaling_listen,
@@ -218,6 +243,8 @@ async fn run(cfg: Config) {
     systemd::stopping();
     tracing::info!("shutting down");
     server.abort();
+    sfu.stop();
+    sfu_events.abort();
     jobs.abort();
     monitor.abort();
     #[cfg(unix)]

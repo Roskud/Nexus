@@ -26,7 +26,7 @@ pub struct ClientMsg {
     pub request_id: u64,
     #[prost(
         oneof = "client_msg::Body",
-        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36"
+        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37"
     )]
     pub body: Option<client_msg::Body>,
 }
@@ -94,6 +94,9 @@ pub mod client_msg {
         /// Commit (вход по External Commit или удаление ушедшего) и новая GroupInfo.
         #[prost(message, tag = "36")]
         MlsCommit(MlsCommit),
+        /// SDP-предложение медиасоединения с SFU (после входа в комнату). Ответ — `MediaAnswer`.
+        #[prost(message, tag = "37")]
+        MediaOffer(Sdp),
     }
 }
 
@@ -103,7 +106,7 @@ pub struct ServerMsg {
     pub request_id: u64,
     #[prost(
         oneof = "server_msg::Body",
-        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23"
+        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24"
     )]
     pub body: Option<server_msg::Body>,
 }
@@ -143,6 +146,8 @@ pub mod server_msg {
         /// Событие от сервера (`request_id` = 0).
         #[prost(message, tag = "23")]
         Event(Event),
+        #[prost(message, tag = "24")]
+        MediaAnswer(Sdp),
     }
 }
 
@@ -319,8 +324,25 @@ pub struct MlsCommitted {
 }
 
 #[derive(Clone, PartialEq, Message)]
+pub struct Sdp {
+    #[prost(string, tag = "1")]
+    pub sdp: String,
+}
+
+/// В принимающий слот `mid` теперь идёт голос этого участника (`device_id` = 0 — слот свободен).
+#[derive(Clone, PartialEq, Message)]
+pub struct MediaSlot {
+    #[prost(string, tag = "1")]
+    pub mid: String,
+    #[prost(int64, tag = "2")]
+    pub device_id: i64,
+    #[prost(int64, tag = "3")]
+    pub account_id: i64,
+}
+
+#[derive(Clone, PartialEq, Message)]
 pub struct Event {
-    #[prost(oneof = "event::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
+    #[prost(oneof = "event::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9")]
     pub kind: Option<event::Kind>,
 }
 
@@ -347,6 +369,8 @@ pub mod event {
         MlsRemove(MlsRemove),
         #[prost(message, tag = "8")]
         MlsCommitted(MlsCommitted),
+        #[prost(message, tag = "9")]
+        MediaSlot(MediaSlot),
     }
 }
 
@@ -656,6 +680,7 @@ mod tests {
             C::DeleteRoom(RoomRef::default()),
             C::MlsGroupCreated(MlsGroupCreated::default()),
             C::MlsCommit(MlsCommit::default()),
+            C::MediaOffer(Sdp::default()),
         ];
         for b in clients {
             let m = ClientMsg::new(1, b);
@@ -675,6 +700,7 @@ mod tests {
             S::AccountCerts(AccountCerts::default()),
             S::RoomCreated(RoomRef::default()),
             S::Rooms(Rooms::default()),
+            S::MediaAnswer(Sdp::default()),
             S::Event(Event {
                 kind: Some(event::Kind::RoomsChanged(Empty {})),
             }),
@@ -688,6 +714,7 @@ mod tests {
             event::Kind::MlsJoin(MlsJoin::default()),
             event::Kind::MlsRemove(MlsRemove::default()),
             event::Kind::MlsCommitted(MlsCommitted::default()),
+            event::Kind::MediaSlot(MediaSlot::default()),
         ];
         for k in kinds {
             let m = ServerMsg::event(k);

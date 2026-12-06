@@ -26,6 +26,7 @@ use crate::hub::Hub;
 use crate::mls_ds::{Ds, DsError};
 use crate::rooms::{RoomError, RoomService};
 use nexus_proto::event::Kind as Ev;
+use nexus_sfu::{SfuError, SfuEvent, SfuHandle};
 use tokio::sync::mpsc;
 
 #[derive(Clone, Debug)]
@@ -72,6 +73,8 @@ pub struct Gateway {
     /// Delivery Service MLS: порядок операций состава в комнатах.
     ds: Mutex<Ds>,
     started: std::time::Instant,
+    /// SFU (пересылка голоса). Без него сервер работает, но медиасоединения отклоняются.
+    sfu: std::sync::OnceLock<SfuHandle>,
 }
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -139,6 +142,7 @@ impl Gateway {
     ) -> Arc<Self> {
         Arc::new(Self {
             ds: Mutex::new(Ds::default()),
+            sfu: std::sync::OnceLock::new(),
             started: std::time::Instant::now(),
             auth,
             clock,
@@ -271,6 +275,49 @@ impl Gateway {
         }
     }
 
+    /// Подключить SFU и разбирать его события (назначение слотов → клиентам).
+    pub fn attach_sfu(
+        self: &Arc<Self>,
+        sfu: SfuHandle,
+        mut events: tokio::sync::mpsc::Receiver<SfuEvent>,
+    ) -> tokio::task::JoinHandle<()> {
+        let _ = self.sfu.set(sfu);
+        let gw = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Some(ev) = events.recv().await {
+                let Some(gw) = gw.upgrade() else { break };
+                match ev {
+                    SfuEvent::Slot {
+                        receiver,
+                        mid,
+                        origin,
+                    } => {
+                        let device_id = origin.unwrap_or(0);
+                        let account_id = origin.and_then(|o| gw.rooms.account_of(o)).unwrap_or(0);
+                        gw.hub.send(
+                            receiver,
+                            ServerMsg::event(Ev::MediaSlot(nexus_proto::MediaSlot {
+                                mid,
+                                device_id,
+                                account_id,
+                            })),
+                        );
+                    }
+                    SfuEvent::Connected { peer } => {
+                        tracing::debug!("media connected: device {peer}")
+                    }
+                    SfuEvent::Disconnected { peer } => {
+                        tracing::debug!("media disconnected: device {peer}")
+                    }
+                }
+            }
+        })
+    }
+
+    fn sfu(&self) -> Option<&SfuHandle> {
+        self.sfu.get()
+    }
+
     fn now_ms(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
     }
@@ -291,6 +338,9 @@ impl Gateway {
     }
 
     fn leave_room(&self, a: Authed) {
+        if let Some(sfu) = self.sfu() {
+            let _ = sfu.leave(a.device_id);
+        }
         if let Some(room) = self.rooms.leave(a.device_id) {
             let outs = self
                 .ds
@@ -409,6 +459,7 @@ impl Gateway {
                 | C::DeleteRoom(_)
                 | C::MlsGroupCreated(_)
                 | C::MlsCommit(_)
+                | C::MediaOffer(_)
         ) {
             return self.handle_room(id, body, st).await;
         }
@@ -438,7 +489,8 @@ impl Gateway {
             | C::TransferRoom(_)
             | C::DeleteRoom(_)
             | C::MlsGroupCreated(_)
-            | C::MlsCommit(_) => unreachable!("room messages are handled by handle_room"),
+            | C::MlsCommit(_)
+            | C::MediaOffer(_) => unreachable!("room messages are handled by handle_room"),
             C::RegisterStart(r) => self
                 .auth
                 .start_registration(&r.username, &r.password, ip)
@@ -697,6 +749,11 @@ impl Gateway {
                                 .filter(|&d| d != a.device_id),
                             &joined,
                         );
+                        if prev.is_some()
+                            && let Some(sfu) = self.sfu()
+                        {
+                            let _ = sfu.move_to(a.device_id, m.room_id);
+                        }
                         // События MLS — после MemberJoined, порядок по одному соединению сохраняется.
                         self.dispatch(outs);
                         Ok(S::Ok(Empty {}))
@@ -749,6 +806,11 @@ impl Gateway {
             C::DeleteRoom(m) => match self.rooms.delete(a, m.room_id).await {
                 Ok(evicted) => {
                     self.ds.lock().unwrap().drop_room(m.room_id);
+                    if let Some(sfu) = self.sfu() {
+                        for d in &evicted {
+                            let _ = sfu.leave(*d);
+                        }
+                    }
                     self.hub.send_many(
                         evicted,
                         &ServerMsg::event(Ev::RoomDeleted(nexus_proto::RoomRef {
@@ -769,6 +831,36 @@ impl Gateway {
                 return self.mls_reply(id, a, m.room_id, |ds, now| {
                     ds.commit(m.room_id, a.device_id, m.epoch, m.commit, m.group_info, now)
                 });
+            }
+            C::MediaOffer(o) => {
+                let Some(room) = self.rooms.room_of(a.device_id) else {
+                    return ServerMsg::error(
+                        id,
+                        "media_not_in_room",
+                        "сначала войдите в комнату",
+                        0,
+                    );
+                };
+                let Some(sfu) = self.sfu() else {
+                    return ServerMsg::error(
+                        id,
+                        "media_unavailable",
+                        "голосовой сервер не запущен",
+                        5,
+                    );
+                };
+                if o.sdp.len() > 16 * 1024 {
+                    return ServerMsg::error(id, "media_bad_offer", "слишком большое SDP", 0);
+                }
+                return match sfu.join(a.device_id, room, o.sdp).await {
+                    Ok(sdp) => ServerMsg::new(id, S::MediaAnswer(nexus_proto::Sdp { sdp })),
+                    Err(SfuError::BadOffer(e)) => {
+                        ServerMsg::error(id, "media_bad_offer", format!("неверное SDP: {e}"), 0)
+                    }
+                    Err(SfuError::Stopped) => {
+                        ServerMsg::error(id, "media_unavailable", "голосовой сервер не запущен", 5)
+                    }
+                };
             }
             _ => unreachable!("not a room message"),
         };

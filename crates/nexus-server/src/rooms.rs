@@ -569,6 +569,13 @@ impl RoomService {
         v
     }
 
+    /// Аккаунт устройства, находящегося в какой-либо комнате.
+    pub fn account_of(&self, device_id: i64) -> Option<i64> {
+        let p = self.presence.lock().unwrap();
+        let room = p.device_room.get(&device_id)?;
+        p.rooms.get(room)?.get(&device_id).copied()
+    }
+
     pub fn room_of(&self, device_id: i64) -> Option<i64> {
         self.presence
             .lock()

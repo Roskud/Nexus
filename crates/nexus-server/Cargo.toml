@@ -41,6 +41,7 @@ libc = "0.2"
 sd-notify = "0.5"
 
 [dev-dependencies]
+nexus-sfu = { path = "../nexus-sfu", features = ["test-client"] }
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 nexus-client-core = { path = "../nexus-client-core" }

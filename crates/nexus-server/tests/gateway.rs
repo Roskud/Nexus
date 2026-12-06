@@ -50,6 +50,16 @@ async fn start(limits: GatewayLimits) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let gw = Gateway::with_defaults(auth.clone(), clock, limits);
+    let (ev_tx, ev_rx) = tokio::sync::mpsc::channel(1024);
+    let (sfu, _) = nexus_sfu::SfuHandle::start(
+        nexus_sfu::SfuConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            public: "127.0.0.1:0".parse().unwrap(),
+        },
+        ev_tx,
+    )
+    .unwrap();
+    gw.attach_sfu(sfu, ev_rx);
     tokio::spawn(gw.serve(listener, acceptor));
     Server {
         pin: ServerPin {
@@ -788,4 +798,83 @@ async fn mls_room_through_delivery_service() {
     assert!(cl.iter().all(|c| c.m.epoch() == Some(4)));
     let f = cl[2].m.encrypt(b"new", now).unwrap();
     assert_eq!(cl[0].m.decrypt(&f, now).unwrap(), b"new");
+}
+
+/// Голос через шлюз: вход в комнату → SDP через signaling → пересылка SFU; события слотов.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn voice_through_gateway_and_sfu() {
+    use nexus_proto::{CreateRoom, JoinRoom, RoomRef, Sdp, event::Kind as Ev};
+    use nexus_sfu::test_client::{TestClient, offer};
+    let s = start(GatewayLimits::default()).await;
+    let (ka, kb) = (key(), key());
+    let ta = register(&s, "vera", 31, &ka).await;
+    let tb = register(&s, "gleb", 32, &kb).await;
+    let (mut a, ra) = resume(&s, &ta, &ka).await;
+    let (mut b, _) = resume(&s, &tb, &kb).await;
+    let S::Authenticated(ida) = ra else { panic!() };
+
+    // Без комнаты медиасоединение не дают.
+    let r = a
+        .request(C::MediaOffer(Sdp { sdp: offer(2).2 }))
+        .await
+        .unwrap();
+    assert_eq!(err_code(&r), "media_not_in_room");
+
+    let S::RoomCreated(RoomRef { room_id }) = a
+        .request(C::CreateRoom(CreateRoom {
+            name: "Голос".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let join = C::JoinRoom(JoinRoom {
+        room_id,
+        password: String::new(),
+    });
+    let mut clients = Vec::new();
+    for (c, id) in [(&mut a, 1u64), (&mut b, 2u64)] {
+        assert!(matches!(c.request(join.clone()).await.unwrap(), S::Ok(_)));
+        let prepared = offer(4);
+        let S::MediaAnswer(ans) = c
+            .request(C::MediaOffer(Sdp {
+                sdp: prepared.2.clone(),
+            }))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        clients.push(TestClient::start(id, prepared, &ans.sdp, true));
+    }
+    let t = std::time::Instant::now();
+    while clients[1].count_from(1) < 10 || clients[0].count_from(2) < 10 {
+        assert!(t.elapsed() < Duration::from_secs(10), "голос не дошёл");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // B получает событие: в слот пришёл голос A (с аккаунтом A).
+    let slot = loop {
+        let e = tokio::time::timeout(Duration::from_secs(5), b.next_event())
+            .await
+            .expect("slot event")
+            .unwrap();
+        if let Ev::MediaSlot(m) = e {
+            break m;
+        }
+    };
+    assert_eq!(slot.device_id, ida.device_id);
+    assert_eq!(slot.account_id, ida.account_id);
+    assert!(!slot.mid.is_empty());
+
+    // A выходит из комнаты — его голос больше не идёт B.
+    assert!(matches!(
+        a.request(C::LeaveRoom(Empty {})).await.unwrap(),
+        S::Ok(_)
+    ));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    clients[1].reset();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(clients[1].count_from(1), 0);
 }
