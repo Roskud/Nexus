@@ -26,6 +26,8 @@ jobs:
     container: rust:1-bookworm
     steps:
       - uses: actions/checkout@v4
+      # cmake нужен libopus (тесты сервера тянут клиентскую часть через dev-зависимости).
+      - run: apt-get update && apt-get install -y --no-install-recommends cmake
       - run: cargo build --release -p nexus-server -p nexus-admin
       - run: ./target/release/nexus-server --version && ./target/release/nexus-admin --version
       - run: cargo test --release -p nexus-server

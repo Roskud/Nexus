@@ -6,11 +6,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
+#[cfg(unix)]
 use nexus_server::admin::{AdminCtx, Request};
 use nexus_server::auth::{AuthService, DeferredNotifier, DeviceInfo, KeyAlg, SystemClock};
 use nexus_server::config::Config;
 use nexus_server::db::Db;
+#[cfg(unix)]
 use nexus_server::gateway::{Gateway, GatewayLimits};
+#[cfg(unix)]
 use nexus_server::metrics::Metrics;
 use nexus_server::telegram::{Chat, TelegramApi, TgMessage, Update, User, handle_update};
 use rand::RngCore;

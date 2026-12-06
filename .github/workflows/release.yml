@@ -33,6 +33,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.TAG }}
+      - run: apt-get update && apt-get install -y --no-install-recommends cmake
       - run: cargo build --release -p nexus-server -p nexus-admin
       - run: |
           mkdir -p dist/nexus-server-debian12/bin dist/nexus-server-debian12/deploy
