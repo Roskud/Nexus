@@ -1,0 +1,16 @@
+[package]
+name = "hybrid-lab"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Этап 2: гибрид P2P/SFU для трансляций — NAT-матрица и переключение путей (виртуальная сеть + str0m)"
+
+[dependencies]
+str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
+hmac = "0.12"
+sha1 = "0.10"
+
+[profile.release]
+debug = 1
+
+[workspace]
