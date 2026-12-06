@@ -1,0 +1,420 @@
+//! Шлюз signaling: TLS 1.3 → WebSocket → protobuf.
+//!
+//! Защита: лимит подключений на IP и всего, тайм-аут TLS/WebSocket-рукопожатия, `Hello` первым
+//! сообщением с проверкой версии, максимальный размер кадра, ограничение частоты сообщений
+//! (token bucket) с разрывом при злоупотреблении, тайм-аут простоя. Сессия активируется только
+//! подписью ключа устройства над случайным вызовом (Resume → Challenge → Prove).
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use futures_util::{SinkExt, StreamExt};
+use nexus_proto::prost::Message as _;
+use nexus_proto::{
+    Authenticated, Challenge, ClientMsg, Empty, HelloOk, MAX_FRAME_BYTES, PROTOCOL_VERSION,
+    RegisterStarted, ServerMsg, Session, client_msg::Body as C, server_msg::Body as S,
+};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+
+use crate::auth::{AuthError, AuthService, Authed, Clock, DeviceInfo, KeyAlg};
+
+#[derive(Clone, Debug)]
+pub struct GatewayLimits {
+    pub max_conns_per_ip: u32,
+    pub max_conns_total: u32,
+    pub handshake_timeout: Duration,
+    pub idle_timeout: Duration,
+    /// Средняя частота сообщений на соединение и запас (burst).
+    pub msgs_per_sec: f64,
+    pub msgs_burst: f64,
+}
+
+impl Default for GatewayLimits {
+    fn default() -> Self {
+        Self {
+            max_conns_per_ip: 16,
+            max_conns_total: 512,
+            handshake_timeout: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(90),
+            msgs_per_sec: 20.0,
+            msgs_burst: 60.0,
+        }
+    }
+}
+
+pub struct Gateway {
+    auth: Arc<AuthService>,
+    clock: Arc<dyn Clock>,
+    limits: GatewayLimits,
+    conns: Mutex<HashMap<IpAddr, u32>>,
+}
+
+/// Снимает счётчик подключения при любом завершении задачи.
+struct ConnGuard {
+    gw: Arc<Gateway>,
+    ip: IpAddr,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        let mut m = self.gw.conns.lock().unwrap();
+        if let Some(n) = m.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.ip);
+            }
+        }
+    }
+}
+
+struct Bucket {
+    tokens: f64,
+    last: Instant,
+}
+
+impl Bucket {
+    fn take(&mut self, rate: f64, burst: f64) -> bool {
+        let now = Instant::now();
+        self.tokens = (self.tokens + now.duration_since(self.last).as_secs_f64() * rate).min(burst);
+        self.last = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Default)]
+struct ConnState {
+    hello: bool,
+    authed: Option<Authed>,
+    token: Option<String>,
+    challenge: Option<[u8; 32]>,
+    close: bool,
+}
+
+impl Gateway {
+    pub fn new(auth: Arc<AuthService>, clock: Arc<dyn Clock>, limits: GatewayLimits) -> Arc<Self> {
+        Arc::new(Self {
+            auth,
+            clock,
+            limits,
+            conns: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn active_connections(&self) -> u32 {
+        self.conns.lock().unwrap().values().sum()
+    }
+
+    /// Принимает подключения, пока не отменят задачу.
+    pub async fn serve(self: Arc<Self>, listener: TcpListener, acceptor: TlsAcceptor) {
+        loop {
+            let (stream, peer) = match listener.accept().await {
+                Ok(x) => x,
+                Err(e) => {
+                    tracing::warn!("accept: {e}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            let Some(guard) = self.admit(peer.ip()) else {
+                drop(stream); // сверх лимита — молча закрываем, без TLS
+                continue;
+            };
+            let gw = self.clone();
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let _guard = guard;
+                if let Err(e) = gw.connection(stream, peer, acceptor).await {
+                    tracing::debug!("connection {peer}: {e}");
+                }
+            });
+        }
+    }
+
+    fn admit(self: &Arc<Self>, ip: IpAddr) -> Option<ConnGuard> {
+        let mut m = self.conns.lock().unwrap();
+        let total: u32 = m.values().sum();
+        let per_ip = m.get(&ip).copied().unwrap_or(0);
+        if total >= self.limits.max_conns_total || per_ip >= self.limits.max_conns_per_ip {
+            return None;
+        }
+        *m.entry(ip).or_insert(0) += 1;
+        Some(ConnGuard {
+            gw: self.clone(),
+            ip,
+        })
+    }
+
+    async fn connection(
+        &self,
+        stream: TcpStream,
+        peer: SocketAddr,
+        acceptor: TlsAcceptor,
+    ) -> Result<(), String> {
+        let _ = stream.set_nodelay(true);
+        let hs = self.limits.handshake_timeout;
+        let tls = tokio::time::timeout(hs, acceptor.accept(stream))
+            .await
+            .map_err(|_| "tls timeout")?
+            .map_err(|e| e.to_string())?;
+        let cfg = WebSocketConfig::default()
+            .max_message_size(Some(MAX_FRAME_BYTES))
+            .max_frame_size(Some(MAX_FRAME_BYTES));
+        let ws = tokio::time::timeout(
+            hs,
+            tokio_tungstenite::accept_async_with_config(tls, Some(cfg)),
+        )
+        .await
+        .map_err(|_| "ws timeout")?
+        .map_err(|e| e.to_string())?;
+        let (mut tx, mut rx) = ws.split();
+        let mut st = ConnState::default();
+        let mut bucket = Bucket {
+            tokens: self.limits.msgs_burst,
+            last: Instant::now(),
+        };
+        let mut violations = 0u32;
+        loop {
+            let next = tokio::time::timeout(self.limits.idle_timeout, rx.next())
+                .await
+                .map_err(|_| "idle timeout")?;
+            let Some(frame) = next else { return Ok(()) };
+            let frame = frame.map_err(|e| e.to_string())?;
+            let data = match frame {
+                Message::Binary(b) => b,
+                Message::Ping(_) | Message::Pong(_) => continue,
+                Message::Close(_) => return Ok(()),
+                Message::Text(_) | Message::Frame(_) => {
+                    return Err("text frames are not allowed".into());
+                }
+            };
+            if !bucket.take(self.limits.msgs_per_sec, self.limits.msgs_burst) {
+                violations += 1;
+                let _ = tx
+                    .send(bin(ServerMsg::error(
+                        0,
+                        "rate_limited",
+                        "слишком много запросов",
+                        1,
+                    )))
+                    .await;
+                if violations >= 20 {
+                    return Err("rate limit abuse".into());
+                }
+                continue;
+            }
+            let reply = match ClientMsg::decode(data.as_ref()) {
+                Ok(m) => self.handle(m, &mut st, peer.ip()).await,
+                Err(_) => {
+                    st.close = true;
+                    ServerMsg::error(0, "bad_request", "некорректное сообщение", 0)
+                }
+            };
+            tx.send(bin(reply)).await.map_err(|e| e.to_string())?;
+            if st.close {
+                let _ = tx.close().await;
+                return Ok(());
+            }
+        }
+    }
+
+    async fn handle(&self, m: ClientMsg, st: &mut ConnState, ip: IpAddr) -> ServerMsg {
+        let id = m.request_id;
+        let Some(body) = m.body else {
+            return ServerMsg::error(id, "bad_request", "пустое сообщение", 0);
+        };
+        if !st.hello && !matches!(body, C::Hello(_)) {
+            st.close = true;
+            return ServerMsg::error(
+                id,
+                "hello_required",
+                "первым должно быть сообщение Hello",
+                0,
+            );
+        }
+        let r: Result<S, AuthError> = match body {
+            C::Hello(h) => {
+                if h.protocol_version != PROTOCOL_VERSION {
+                    st.close = true;
+                    return ServerMsg::error(
+                        id,
+                        "protocol_version",
+                        format!("нужна версия протокола {PROTOCOL_VERSION}: обновите NEXUS"),
+                        0,
+                    );
+                }
+                st.hello = true;
+                Ok(S::HelloOk(HelloOk {
+                    protocol_version: PROTOCOL_VERSION,
+                    server_time: self.clock.now(),
+                }))
+            }
+            C::Ping(_) => Ok(S::Pong(Empty {})),
+            C::RegisterStart(r) => self
+                .auth
+                .start_registration(&r.username, &r.password, ip)
+                .await
+                .map(|d| {
+                    S::RegisterStarted(RegisterStarted {
+                        draft_id: d.draft_id,
+                        start_token: d.start_token,
+                        deep_link: d.deep_link,
+                        expires_at: d.expires_at,
+                    })
+                }),
+            C::RegisterVerifyCode(r) => self
+                .auth
+                .verify_code(r.draft_id, &r.start_token, &r.code)
+                .await
+                .map(|_| S::Ok(Empty {})),
+            C::RegisterComplete(r) => match device(r.device) {
+                Some(d) => self
+                    .auth
+                    .complete_registration(
+                        r.draft_id,
+                        &r.start_token,
+                        &r.account_key,
+                        &r.recovery_key,
+                        d,
+                        ip,
+                    )
+                    .await
+                    .map(session),
+                None => Err(AuthError::BadKey),
+            },
+            C::Login(r) => match device(r.device) {
+                Some(d) => self
+                    .auth
+                    .login(&r.username, &r.password, d, ip)
+                    .await
+                    .map(session),
+                None => Err(AuthError::BadKey),
+            },
+            C::Resume(r) => {
+                let nonce = AuthService::challenge();
+                st.token = Some(r.token);
+                st.challenge = Some(nonce);
+                st.authed = None;
+                Ok(S::Challenge(Challenge {
+                    nonce: nonce.to_vec(),
+                }))
+            }
+            C::Prove(p) => match (st.token.clone(), st.challenge.take()) {
+                (Some(token), Some(nonce)) => self
+                    .auth
+                    .authenticate(&token, &nonce, &p.signature)
+                    .await
+                    .map(|a| {
+                        st.authed = Some(a);
+                        S::Authenticated(Authenticated {
+                            account_id: a.account_id,
+                            device_id: a.device_id,
+                        })
+                    }),
+                _ => Err(AuthError::SessionInvalid),
+            },
+            C::ResetPassword(r) => self
+                .auth
+                .reset_password(&r.username, &r.new_password, r.ts, &r.signature, ip)
+                .await
+                .map(|_| S::Ok(Empty {})),
+            C::Logout(_) => match (st.authed, st.token.clone()) {
+                (Some(_), Some(t)) => {
+                    st.close = true;
+                    self.auth.logout(&t).await.map(|_| S::Ok(Empty {}))
+                }
+                _ => return unauth(id),
+            },
+            C::RevokeAllSessions(_) => match st.authed {
+                Some(a) => {
+                    st.close = true;
+                    self.auth
+                        .revoke_all(a.account_id)
+                        .await
+                        .map(|_| S::Ok(Empty {}))
+                }
+                None => return unauth(id),
+            },
+        };
+        match r {
+            Ok(b) => ServerMsg::new(id, b),
+            Err(e) => error_reply(id, e),
+        }
+    }
+}
+
+fn unauth(id: u64) -> ServerMsg {
+    ServerMsg::error(id, "unauthenticated", "нужен вход", 0)
+}
+
+fn bin(m: ServerMsg) -> Message {
+    Message::Binary(m.encode_to_vec().into())
+}
+
+fn session(s: crate::auth::NewSession) -> S {
+    S::Session(Session {
+        token: s.token,
+        account_id: s.account_id,
+        device_id: s.device_id,
+        new_device: s.new_device,
+    })
+}
+
+fn device(d: Option<nexus_proto::Device>) -> Option<DeviceInfo> {
+    let d = d?;
+    let alg = match d.alg.as_str() {
+        "ed25519" => KeyAlg::Ed25519,
+        _ => return None,
+    };
+    if d.name.chars().count() > 64 || d.hw_fingerprint.len() > 256 {
+        return None;
+    }
+    Some(DeviceInfo {
+        key: d.key,
+        alg,
+        hw_fingerprint: (!d.hw_fingerprint.is_empty()).then_some(d.hw_fingerprint),
+        name: if d.name.is_empty() {
+            "Компьютер".into()
+        } else {
+            d.name
+        },
+    })
+}
+
+fn error_reply(id: u64, e: AuthError) -> ServerMsg {
+    let (code, retry) = match &e {
+        AuthError::InvalidUsername => ("invalid_username", 0),
+        AuthError::UsernameTaken => ("username_taken", 0),
+        AuthError::Password(_) => ("weak_password", 0),
+        AuthError::RateLimited => ("rate_limited", 60),
+        AuthError::DraftNotFound => ("draft_not_found", 0),
+        AuthError::TelegramAlreadyUsed => ("telegram_used", 0),
+        AuthError::CodeNotSent => ("code_not_sent", 0),
+        AuthError::CodeInvalid { .. } => ("code_invalid", 0),
+        AuthError::CodeExpired => ("code_expired", 0),
+        AuthError::CodeResendTooSoon(s) => ("code_resend_too_soon", *s),
+        AuthError::NotVerified => ("not_verified", 0),
+        AuthError::BadKey => ("bad_key", 0),
+        AuthError::DeviceBoundToOtherAccount => ("device_bound", 0),
+        AuthError::HardwareBoundToOtherAccount => ("hardware_bound", 0),
+        AuthError::InvalidCredentials => ("invalid_credentials", 0),
+        AuthError::AccountLocked { retry_after } => ("account_locked", *retry_after),
+        AuthError::PendingApproval => ("pending_approval", 0),
+        AuthError::SessionInvalid => ("session_invalid", 0),
+        AuthError::BadSignature => ("bad_signature", 0),
+        AuthError::Db(err) => {
+            tracing::error!("db error: {err}");
+            ("internal", 0)
+        }
+    };
+    ServerMsg::error(id, code, e.to_string(), retry)
+}

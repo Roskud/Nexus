@@ -58,3 +58,4 @@ argon2_m_kib = 19456
 argon2_t = 2
 argon2_p = 1
 argon2_concurrency = 2
+pepper_file = "/etc/nexus/secrets/pepper"

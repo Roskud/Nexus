@@ -8,3 +8,4 @@ publish = false
 
 [dependencies]
 nexus-common = { path = "../nexus-common" }
+prost = "0.14"

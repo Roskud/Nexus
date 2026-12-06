@@ -171,6 +171,8 @@ pub struct Auth {
     pub argon2_t: u32,
     pub argon2_p: u32,
     pub argon2_concurrency: usize,
+    /// Секрет для HMAC отпечатков оборудования и кодов (32+ байта, создаёт `nexus-admin init`).
+    pub pepper_file: PathBuf,
 }
 
 impl Default for Auth {
@@ -182,6 +184,7 @@ impl Default for Auth {
             argon2_t: 2,
             argon2_p: 1,
             argon2_concurrency: 2,
+            pepper_file: "/etc/nexus/secrets/pepper".into(),
         }
     }
 }
