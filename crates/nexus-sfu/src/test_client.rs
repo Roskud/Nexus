@@ -26,7 +26,7 @@ pub struct Received {
     pub from: HashMap<u64, u64>,
     /// задержки отправитель → SFU → получатель, мкс
     pub latency_us: Vec<u32>,
-    /// mid → последний номер пакета; число нарушений монотонности
+    /// поток (SSRC) → последний номер пакета; число нарушений монотонности
     pub last_seq: HashMap<String, u64>,
     pub seq_backwards: u64,
 }
@@ -178,12 +178,8 @@ fn run(
                         r.latency_us
                             .push((epoch_ns().saturating_sub(sent_ns) / 1000) as u32);
                     }
-                    let mid = p
-                        .header
-                        .ext_vals
-                        .mid
-                        .map(|m| m.to_string())
-                        .unwrap_or_default();
+                    // Поток слота — по SSRC (MID отправитель кладёт не в каждый пакет).
+                    let mid = format!("{:?}", p.header.ssrc);
                     let s = *p.seq_no;
                     if let Some(&last) = r.last_seq.get(&mid)
                         && s <= last

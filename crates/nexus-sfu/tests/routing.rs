@@ -5,6 +5,9 @@ use std::time::{Duration, Instant};
 use nexus_sfu::test_client::{TestClient, offer};
 use nexus_sfu::{SfuConfig, SfuEvent, SfuHandle};
 
+/// Тесты файла нагружают CPU (десятки клиентов в отладочной сборке) — по одному за раз.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
     let t = Instant::now();
     while !f() {
@@ -41,6 +44,7 @@ async fn client(sfu: &SfuHandle, id: i64, room: i64, slots: usize) -> TestClient
 
 #[tokio::test(flavor = "current_thread")]
 async fn voice_is_routed_by_room_mute_and_move() {
+    let _serial = SERIAL.lock().await;
     let (sfu, thread, mut ev_rx) = sfu(6);
     let a = client(&sfu, 1, 100, 4).await;
     let b = client(&sfu, 2, 100, 4).await;
@@ -116,6 +120,7 @@ async fn voice_is_routed_by_room_mute_and_move() {
 /// занимает следующий, слотов у слушателя хватает (освободившийся слот переиспользуется).
 #[tokio::test(flavor = "current_thread")]
 async fn only_loudest_n_are_forwarded() {
+    let _serial = SERIAL.lock().await;
     use std::sync::atomic::Ordering;
     let (sfu, thread, _ev) = sfu(3);
     let mut talkers = Vec::new();
@@ -164,6 +169,7 @@ async fn only_loudest_n_are_forwarded() {
 /// Цифры CPU — в примере `talkers` (release); здесь — только корректность под нагрузкой.
 #[tokio::test(flavor = "current_thread")]
 async fn thirty_two_talkers_regression() {
+    let _serial = SERIAL.lock().await;
     use std::sync::atomic::Ordering;
     let (sfu, thread, mut ev) = sfu(6);
     tokio::spawn(async move { while ev.recv().await.is_some() {} });
@@ -203,11 +209,11 @@ async fn thirty_two_talkers_regression() {
     lat.sort_unstable();
     let p99 = lat[lat.len() * 99 / 100];
     assert!(p99 < 100_000, "p99 {p99} мкс");
-    assert!(
-        clients
-            .iter()
-            .all(|c| c.received.lock().unwrap().seq_backwards == 0)
-    );
+    let back: u64 = clients
+        .iter()
+        .map(|c| c.received.lock().unwrap().seq_backwards)
+        .sum();
+    assert_eq!(back, 0, "номера пакетов пошли назад");
     sfu.stop();
     thread.join().unwrap();
 }
