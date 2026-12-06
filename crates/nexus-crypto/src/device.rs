@@ -85,6 +85,58 @@ impl DeviceCert {
         }
     }
 
+    /// Двоичное представление (хранение на сервере, передача собеседникам).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = vec![1u8];
+        put(&mut b, &self.account_key);
+        put(&mut b, &self.device_key);
+        put(&mut b, &self.mls_signature_key);
+        put(&mut b, self.device_name.as_bytes());
+        b.extend_from_slice(&self.issued_at.to_be_bytes());
+        b.extend_from_slice(&self.signature);
+        b
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<Self, CertError> {
+        fn take<'a>(b: &mut &'a [u8], n: usize) -> Result<&'a [u8], CertError> {
+            if b.len() < n {
+                return Err(CertError::BadKey);
+            }
+            let (h, t) = b.split_at(n);
+            *b = t;
+            Ok(h)
+        }
+        fn field<'a>(b: &mut &'a [u8]) -> Result<&'a [u8], CertError> {
+            let n = u32::from_be_bytes(take(b, 4)?.try_into().unwrap()) as usize;
+            if n > 4096 {
+                return Err(CertError::BadKey);
+            }
+            take(b, n)
+        }
+        let mut b = b;
+        if take(&mut b, 1)? != [1u8] {
+            return Err(CertError::BadKey);
+        }
+        let account_key: [u8; 32] = field(&mut b)?.try_into().map_err(|_| CertError::BadKey)?;
+        let device_key: [u8; 32] = field(&mut b)?.try_into().map_err(|_| CertError::BadKey)?;
+        let mls_signature_key = field(&mut b)?.to_vec();
+        let device_name =
+            String::from_utf8(field(&mut b)?.to_vec()).map_err(|_| CertError::BadKey)?;
+        let issued_at = i64::from_be_bytes(take(&mut b, 8)?.try_into().unwrap());
+        let signature: [u8; 64] = take(&mut b, 64)?.try_into().unwrap();
+        if !b.is_empty() {
+            return Err(CertError::BadKey);
+        }
+        Ok(Self {
+            account_key,
+            device_key,
+            mls_signature_key,
+            device_name,
+            issued_at,
+            signature,
+        })
+    }
+
     /// Проверка: подписан ключом ожидаемого аккаунта.
     pub fn verify(&self, expected_account: &[u8; 32]) -> Result<(), CertError> {
         if &self.account_key != expected_account {
@@ -104,12 +156,20 @@ impl DeviceCert {
 }
 
 /// Код подключения нового устройства: 6 слов из SHA-256 ключей устройства (66 бит).
-/// Новое устройство показывает код, старое — тоже; пользователь сравнивает.
-pub fn link_code(device_key: &[u8; 32], mls_signature_key: &[u8]) -> [String; 6] {
+/// Новое устройство показывает код, старое — тоже; пользователь сравнивает. В код входит и
+/// одноразовый HPKE-ключ, под который старое устройство зашифрует ключи аккаунта, — поэтому
+/// сервер не может незаметно подменить ни ключ устройства, ни ключ шифрования.
+pub fn link_code(
+    device_key: &[u8; 32],
+    mls_signature_key: &[u8],
+    hpke_public: &[u8],
+) -> [String; 6] {
     let mut h = Sha256::new();
     h.update(b"nexus-link-code-v1");
-    h.update(device_key);
-    h.update(mls_signature_key);
+    for part in [&device_key[..], mls_signature_key, hpke_public] {
+        h.update((part.len() as u32).to_be_bytes());
+        h.update(part);
+    }
     let d = h.finalize();
     let list = Language::English.word_list();
     let bits = u128::from_be_bytes(d[..16].try_into().unwrap());
@@ -155,6 +215,10 @@ mod tests {
         let dev = key(1).verifying_key().to_bytes();
         let cert = DeviceCert::issue(&keys.account, dev, vec![9; 32], "Ноутбук", 1_800_000_000);
         cert.verify(&keys.account_public()).unwrap();
+        // Сериализация без потерь; мусор не разбирается.
+        assert_eq!(DeviceCert::from_bytes(&cert.to_bytes()).unwrap(), cert);
+        assert!(DeviceCert::from_bytes(&cert.to_bytes()[..50]).is_err());
+        assert!(DeviceCert::from_bytes(&[]).is_err());
         // Другой аккаунт.
         let other = RecoveryPhrase::generate().derive();
         assert_eq!(
@@ -188,9 +252,10 @@ mod tests {
     #[test]
     fn link_code_is_deterministic_and_key_bound() {
         let d = key(2).verifying_key().to_bytes();
-        let a = link_code(&d, b"mls");
-        assert_eq!(a, link_code(&d, b"mls"));
-        assert_ne!(a, link_code(&d, b"mls2"));
+        let a = link_code(&d, b"mls", b"hpke");
+        assert_eq!(a, link_code(&d, b"mls", b"hpke"));
+        assert_ne!(a, link_code(&d, b"mls2", b"hpke"));
+        assert_ne!(a, link_code(&d, b"mls", b"hpke2"));
         assert!(
             a.iter()
                 .all(|w| Language::English.word_list().contains(&w.as_str()))

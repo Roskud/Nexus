@@ -6,5 +6,6 @@
 pub mod archive;
 pub mod device;
 pub mod identity;
+pub mod link;
 pub mod room;
 pub mod room_sim;
