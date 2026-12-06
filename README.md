@@ -20,6 +20,7 @@
 | 07 | [Структура проекта](docs/architecture/07-project-structure.md) | Workspace, crates, зависимости, установка на сервер, CI |
 | 2а | [Тест SFU](docs/stage2/01-sfu-benchmark.md) | str0m vs webrtc-rs vs mediasoup — выбран str0m |
 | 2b | [Голосовой тракт](docs/stage2/02-audio-pipeline.md) | Opus, адаптивный jitter buffer, VAD/PTT, микшер, симулятор сети |
+| 2c | [E2EE комнаты](docs/stage2/03-room-e2ee.md) | OpenMLS + SFrame, смена участников без обрывов голоса |
 | 08 | [Решения владельца](docs/architecture/08-decisions.md) | Копии в `Roskud/backup`, подтверждение регистрации через Telegram-бота |
 | — | [Дорожная карта](docs/ROADMAP.md) | Этапы и критерии готовности |
 
