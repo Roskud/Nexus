@@ -751,6 +751,22 @@ impl AuthService {
     }
 
     /// Подтверждено ли устройство для E2EE (есть действительный сертификат).
+    /// Ключ устройства (тот же, что в его сертификате).
+    pub async fn device_key(&self, device_id: i64) -> AuthResult<Vec<u8>> {
+        Ok(self
+            .db
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT device_key FROM devices WHERE id = ?1",
+                    [device_id],
+                    |r| r.get(0),
+                )
+                .optional()?)
+            })
+            .await?
+            .unwrap_or_default())
+    }
+
     pub async fn device_trusted(&self, a: Authed) -> AuthResult<bool> {
         let d = a.device_id;
         Ok(self

@@ -26,7 +26,7 @@ pub struct ClientMsg {
     pub request_id: u64,
     #[prost(
         oneof = "client_msg::Body",
-        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34"
+        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36"
     )]
     pub body: Option<client_msg::Body>,
 }
@@ -88,6 +88,12 @@ pub mod client_msg {
         TransferRoom(TransferRoom),
         #[prost(message, tag = "34")]
         DeleteRoom(RoomRef),
+        /// Ответ на событие `MlsCreate`: первый в комнате создал группу MLS.
+        #[prost(message, tag = "35")]
+        MlsGroupCreated(MlsGroupCreated),
+        /// Commit (вход по External Commit или удаление ушедшего) и новая GroupInfo.
+        #[prost(message, tag = "36")]
+        MlsCommit(MlsCommit),
     }
 }
 
@@ -252,9 +258,69 @@ pub struct MemberEvent {
     pub device_id: i64,
 }
 
+/// Delivery Service MLS (этап 5b-2). Сервер не участвует в группе и не видит ключей: он только
+/// упорядочивает операции состава (по одной на комнату) и пересылает Commit-ы.
+#[derive(Clone, PartialEq, Message)]
+pub struct MlsGroupCreated {
+    #[prost(int64, tag = "1")]
+    pub room_id: i64,
+    #[prost(bytes = "vec", tag = "2")]
+    pub group_info: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct MlsCommit {
+    #[prost(int64, tag = "1")]
+    pub room_id: i64,
+    /// Эпоха, в которой сделан Commit (сервер принимает только текущую).
+    #[prost(uint64, tag = "2")]
+    pub epoch: u64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub commit: Vec<u8>,
+    /// GroupInfo после Commit-а — для следующих входящих.
+    #[prost(bytes = "vec", tag = "4")]
+    pub group_info: Vec<u8>,
+}
+
+/// Войти в группу по External Commit.
+#[derive(Clone, PartialEq, Message)]
+pub struct MlsJoin {
+    #[prost(int64, tag = "1")]
+    pub room_id: i64,
+    #[prost(uint64, tag = "2")]
+    pub epoch: u64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub group_info: Vec<u8>,
+}
+
+/// Назначенному участнику: удалить из группы ушедшее устройство.
+#[derive(Clone, PartialEq, Message)]
+pub struct MlsRemove {
+    #[prost(int64, tag = "1")]
+    pub room_id: i64,
+    #[prost(uint64, tag = "2")]
+    pub epoch: u64,
+    #[prost(int64, tag = "3")]
+    pub device_id: i64,
+    /// Ключ устройства (как в его сертификате) — по нему клиент находит лист MLS.
+    #[prost(bytes = "vec", tag = "4")]
+    pub device_key: Vec<u8>,
+}
+
+/// Принятый сервером Commit — применить всем, кроме автора.
+#[derive(Clone, PartialEq, Message)]
+pub struct MlsCommitted {
+    #[prost(int64, tag = "1")]
+    pub room_id: i64,
+    #[prost(uint64, tag = "2")]
+    pub epoch: u64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub commit: Vec<u8>,
+}
+
 #[derive(Clone, PartialEq, Message)]
 pub struct Event {
-    #[prost(oneof = "event::Kind", tags = "1, 2, 3, 4")]
+    #[prost(oneof = "event::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
     pub kind: Option<event::Kind>,
 }
 
@@ -272,6 +338,15 @@ pub mod event {
         /// Список комнат изменился — клиент перечитывает его (`ListRooms`).
         #[prost(message, tag = "4")]
         RoomsChanged(Empty),
+        /// Вы первый в комнате: создайте группу MLS (ответ — `MlsGroupCreated`).
+        #[prost(message, tag = "5")]
+        MlsCreate(RoomRef),
+        #[prost(message, tag = "6")]
+        MlsJoin(MlsJoin),
+        #[prost(message, tag = "7")]
+        MlsRemove(MlsRemove),
+        #[prost(message, tag = "8")]
+        MlsCommitted(MlsCommitted),
     }
 }
 
@@ -579,6 +654,8 @@ mod tests {
             }),
             C::TransferRoom(TransferRoom::default()),
             C::DeleteRoom(RoomRef::default()),
+            C::MlsGroupCreated(MlsGroupCreated::default()),
+            C::MlsCommit(MlsCommit::default()),
         ];
         for b in clients {
             let m = ClientMsg::new(1, b);
@@ -602,6 +679,20 @@ mod tests {
                 kind: Some(event::Kind::RoomsChanged(Empty {})),
             }),
         ];
+        let kinds = vec![
+            event::Kind::MemberJoined(MemberEvent::default()),
+            event::Kind::MemberLeft(MemberEvent::default()),
+            event::Kind::RoomDeleted(RoomRef::default()),
+            event::Kind::RoomsChanged(Empty {}),
+            event::Kind::MlsCreate(RoomRef::default()),
+            event::Kind::MlsJoin(MlsJoin::default()),
+            event::Kind::MlsRemove(MlsRemove::default()),
+            event::Kind::MlsCommitted(MlsCommitted::default()),
+        ];
+        for k in kinds {
+            let m = ServerMsg::event(k);
+            assert_eq!(ServerMsg::decode(m.encode_to_vec().as_slice()).unwrap(), m);
+        }
         for b in servers {
             let m = ServerMsg::new(1, b);
             assert_eq!(ServerMsg::decode(m.encode_to_vec().as_slice()).unwrap(), m);

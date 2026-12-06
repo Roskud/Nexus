@@ -500,11 +500,18 @@ async fn rooms_and_events_over_network() {
     let (S::Authenticated(ida), S::Authenticated(idb)) = (ra, rb) else {
         panic!()
     };
-    let ev = async |c: &mut nexus_client_core::net::Connection| {
-        tokio::time::timeout(Duration::from_secs(5), c.next_event())
+    // События MLS здесь не проверяются (см. mls_room_through_delivery_service).
+    let ev = async |c: &mut nexus_client_core::net::Connection| loop {
+        let e = tokio::time::timeout(Duration::from_secs(5), c.next_event())
             .await
             .expect("event timeout")
-            .unwrap()
+            .unwrap();
+        if !matches!(
+            e,
+            Ev::MlsCreate(_) | Ev::MlsJoin(_) | Ev::MlsRemove(_) | Ev::MlsCommitted(_)
+        ) {
+            break e;
+        }
     };
 
     let S::RoomCreated(RoomRef { room_id }) = a
@@ -590,4 +597,195 @@ async fn rooms_and_events_over_network() {
         }
     }
     assert!(deleted);
+}
+
+/// Клиент голосовой комнаты в тесте: соединение + участник MLS.
+struct MlsClient {
+    c: nexus_client_core::net::Connection,
+    m: nexus_crypto::room::Member,
+}
+
+impl MlsClient {
+    /// Обрабатывает события сервера, пока они идут (тишина 300 мс — конец).
+    async fn pump(&mut self, now: u64) {
+        use nexus_proto::{MlsCommit, MlsGroupCreated, event::Kind as Ev};
+        loop {
+            let ev =
+                match tokio::time::timeout(Duration::from_millis(300), self.c.next_event()).await {
+                    Err(_) => return,
+                    Ok(e) => e.unwrap(),
+                };
+            match ev {
+                Ev::MlsCreate(r) => {
+                    let group_info = self.m.create_group(now).unwrap();
+                    let rep = self
+                        .c
+                        .request(C::MlsGroupCreated(MlsGroupCreated {
+                            room_id: r.room_id,
+                            group_info,
+                        }))
+                        .await
+                        .unwrap();
+                    assert!(matches!(rep, S::Ok(_)), "{rep:?}");
+                }
+                Ev::MlsJoin(j) => {
+                    let commit = self.m.join_external(&j.group_info, now).unwrap();
+                    let group_info = self.m.group_info().unwrap();
+                    let rep = self
+                        .c
+                        .request(C::MlsCommit(MlsCommit {
+                            room_id: j.room_id,
+                            epoch: j.epoch,
+                            commit,
+                            group_info,
+                        }))
+                        .await
+                        .unwrap();
+                    if !matches!(rep, S::Ok(_)) {
+                        self.m.abort_join();
+                    }
+                }
+                Ev::MlsRemove(rm) => {
+                    let leaf = self.m.leaf_of_device(&rm.device_key).expect("leaf");
+                    let (commit, group_info) = self.m.commit_remove(leaf).unwrap();
+                    let rep = self
+                        .c
+                        .request(C::MlsCommit(MlsCommit {
+                            room_id: rm.room_id,
+                            epoch: rm.epoch,
+                            commit,
+                            group_info,
+                        }))
+                        .await
+                        .unwrap();
+                    if matches!(rep, S::Ok(_)) {
+                        self.m.confirm_commit(now).unwrap();
+                    } else {
+                        self.m.reject_commit().unwrap();
+                    }
+                }
+                Ev::MlsCommitted(c) => self.m.handle(&c.commit, now).unwrap(),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// E2EE комнаты через Delivery Service сервера: настоящие участники OpenMLS входят и выходят,
+/// сервер упорядочивает Commit-ы и не участвует в группе.
+#[tokio::test]
+async fn mls_room_through_delivery_service() {
+    use nexus_crypto::device::DeviceCert;
+    use nexus_crypto::room::{KeyPolicy, Member, new_mls_signer};
+    use nexus_proto::JoinRoom;
+    let s = start(GatewayLimits::default()).await;
+    let mut cl = Vec::new();
+    for (i, name) in ["mila", "nik", "olga"].iter().enumerate() {
+        let dk = key();
+        let token = register(&s, name, 100 + i as i64, &dk).await;
+        let (c, r) = resume(&s, &token, &dk).await;
+        assert!(matches!(r, S::Authenticated(_)));
+        let account = key();
+        let signer = new_mls_signer();
+        let cert = DeviceCert::issue(
+            &account,
+            dk.verifying_key().to_bytes(),
+            signer.public().to_vec(),
+            name,
+            0,
+        );
+        let policy = KeyPolicy {
+            switch_delay_ms: 0,
+            ..KeyPolicy::default()
+        };
+        cl.push(MlsClient {
+            c,
+            m: Member::with_cert(signer, cert, policy).unwrap(),
+        });
+    }
+    let S::RoomCreated(nexus_proto::RoomRef { room_id }) = cl[0]
+        .c
+        .request(C::CreateRoom(nexus_proto::CreateRoom {
+            name: "Голос".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let join = C::JoinRoom(JoinRoom {
+        room_id,
+        password: String::new(),
+    });
+    let mut now = 1000;
+    // Входят по одному; после каждого входа все обрабатывают события.
+    for i in 0..3 {
+        assert!(matches!(
+            cl[i].c.request(join.clone()).await.unwrap(),
+            S::Ok(_)
+        ));
+        for _ in 0..2 {
+            for c in cl.iter_mut().take(i + 1) {
+                now += 10;
+                c.pump(now).await;
+            }
+        }
+    }
+    let epochs: Vec<_> = cl.iter().map(|c| c.m.epoch()).collect();
+    assert_eq!(epochs, vec![Some(2); 3], "все в одной эпохе");
+    assert!(cl.iter().all(|c| c.m.member_count() == 3));
+    // Каждый слышит каждого.
+    for i in 0..3 {
+        let f = cl[i].m.encrypt(b"opus frame", now).unwrap();
+        for j in (0..3).filter(|&j| j != i) {
+            assert_eq!(cl[j].m.decrypt(&f, now).unwrap(), b"opus frame");
+        }
+    }
+    // Второй отключается: назначенный участник (первый) удаляет его, третий применяет Commit.
+    let gone = cl.remove(1);
+    drop(gone.c);
+    for _ in 0..2 {
+        for c in cl.iter_mut() {
+            now += 10;
+            c.pump(now).await;
+        }
+    }
+    assert_eq!(cl[0].m.epoch(), Some(3));
+    assert_eq!(cl[1].m.epoch(), Some(3));
+    assert!(cl.iter().all(|c| c.m.member_count() == 2));
+    let f = cl[0].m.encrypt(b"after", now).unwrap();
+    assert_eq!(cl[1].m.decrypt(&f, now).unwrap(), b"after");
+    // Ушедший не может расшифровать новый кадр.
+    let mut gone_m = gone.m;
+    assert!(gone_m.decrypt(&f, now).is_err());
+    // Новый входит по GroupInfo, присланной вместе с Commit-ом удаления.
+    let dk = key();
+    let token = register(&s, "pavel", 200, &dk).await;
+    let (c, _) = resume(&s, &token, &dk).await;
+    let signer = new_mls_signer();
+    let cert = DeviceCert::issue(
+        &key(),
+        dk.verifying_key().to_bytes(),
+        signer.public().to_vec(),
+        "pavel",
+        0,
+    );
+    cl.push(MlsClient {
+        c,
+        m: Member::with_cert(signer, cert, KeyPolicy::default()).unwrap(),
+    });
+    assert!(matches!(
+        cl[2].c.request(join.clone()).await.unwrap(),
+        S::Ok(_)
+    ));
+    for _ in 0..2 {
+        for c in cl.iter_mut() {
+            now += 10;
+            c.pump(now).await;
+        }
+    }
+    assert!(cl.iter().all(|c| c.m.epoch() == Some(4)));
+    let f = cl[2].m.encrypt(b"new", now).unwrap();
+    assert_eq!(cl[0].m.decrypt(&f, now).unwrap(), b"new");
 }

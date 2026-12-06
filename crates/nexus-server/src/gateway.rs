@@ -23,6 +23,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::auth::{AuthError, AuthService, Authed, Clock, DeviceInfo, KeyAlg};
 use crate::hub::Hub;
+use crate::mls_ds::{Ds, DsError};
 use crate::rooms::{RoomError, RoomService};
 use nexus_proto::event::Kind as Ev;
 use tokio::sync::mpsc;
@@ -68,6 +69,16 @@ pub struct Gateway {
     conns: Mutex<HashMap<IpAddr, u32>>,
     rooms: Arc<RoomService>,
     hub: Arc<Hub>,
+    /// Delivery Service MLS: порядок операций состава в комнатах.
+    ds: Mutex<Ds>,
+    started: std::time::Instant,
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Снимает счётчик подключения при любом завершении задачи.
@@ -127,6 +138,8 @@ impl Gateway {
         limits: GatewayLimits,
     ) -> Arc<Self> {
         Arc::new(Self {
+            ds: Mutex::new(Ds::default()),
+            started: std::time::Instant::now(),
             auth,
             clock,
             limits,
@@ -164,6 +177,20 @@ impl Gateway {
 
     /// Принимает подключения, пока не отменят задачу.
     pub async fn serve(self: Arc<Self>, listener: TcpListener, acceptor: TlsAcceptor) {
+        let ticker = {
+            let gw = Arc::downgrade(&self);
+            tokio::spawn(async move {
+                let mut t = tokio::time::interval(Duration::from_secs(1));
+                loop {
+                    t.tick().await;
+                    match gw.upgrade() {
+                        Some(gw) => gw.ds_tick(),
+                        None => break,
+                    }
+                }
+            })
+        };
+        let _ticker = AbortOnDrop(ticker);
         loop {
             let (stream, peer) = match listener.accept().await {
                 Ok(x) => x,
@@ -244,8 +271,33 @@ impl Gateway {
         }
     }
 
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    /// Разослать события Delivery Service.
+    fn dispatch(&self, outs: Vec<crate::mls_ds::Out>) {
+        for (device, kind) in outs {
+            if !self.hub.send(device, ServerMsg::event(kind)) {
+                tracing::debug!("mls event to device {device} dropped");
+            }
+        }
+    }
+
+    /// Раз в секунду: истёкшие операции MLS переназначаются.
+    pub fn ds_tick(&self) {
+        let outs = self.ds.lock().unwrap().tick(self.now_ms());
+        self.dispatch(outs);
+    }
+
     fn leave_room(&self, a: Authed) {
         if let Some(room) = self.rooms.leave(a.device_id) {
+            let outs = self
+                .ds
+                .lock()
+                .unwrap()
+                .leave(room, a.device_id, self.now_ms());
+            self.dispatch(outs);
             let ev = ServerMsg::event(Ev::MemberLeft(nexus_proto::MemberEvent {
                 room_id: room,
                 account_id: a.account_id,
@@ -355,6 +407,8 @@ impl Gateway {
                 | C::UpdateRoom(_)
                 | C::TransferRoom(_)
                 | C::DeleteRoom(_)
+                | C::MlsGroupCreated(_)
+                | C::MlsCommit(_)
         ) {
             return self.handle_room(id, body, st).await;
         }
@@ -382,7 +436,9 @@ impl Gateway {
             | C::LeaveRoom(_)
             | C::UpdateRoom(_)
             | C::TransferRoom(_)
-            | C::DeleteRoom(_) => unreachable!("room messages are handled by handle_room"),
+            | C::DeleteRoom(_)
+            | C::MlsGroupCreated(_)
+            | C::MlsCommit(_) => unreachable!("room messages are handled by handle_room"),
             C::RegisterStart(r) => self
                 .auth
                 .start_registration(&r.username, &r.password, ip)
@@ -604,6 +660,19 @@ impl Gateway {
                 let pw = (!m.password.is_empty()).then_some(m.password.as_str());
                 match self.rooms.join(a, m.room_id, pw).await {
                     Ok(prev) => {
+                        let key = match self.auth.device_key(a.device_id).await {
+                            Ok(k) => k,
+                            Err(e) => return error_reply(id, e),
+                        };
+                        let now = self.now_ms();
+                        let outs = {
+                            let mut ds = self.ds.lock().unwrap();
+                            let mut o = prev
+                                .map(|old| ds.leave(old, a.device_id, now))
+                                .unwrap_or_default();
+                            o.extend(ds.join(m.room_id, a.device_id, key, now));
+                            o
+                        };
                         let me = nexus_proto::MemberEvent {
                             room_id: m.room_id,
                             account_id: a.account_id,
@@ -628,6 +697,8 @@ impl Gateway {
                                 .filter(|&d| d != a.device_id),
                             &joined,
                         );
+                        // События MLS — после MemberJoined, порядок по одному соединению сохраняется.
+                        self.dispatch(outs);
                         Ok(S::Ok(Empty {}))
                     }
                     Err(e) => Err(e),
@@ -677,6 +748,7 @@ impl Gateway {
             }
             C::DeleteRoom(m) => match self.rooms.delete(a, m.room_id).await {
                 Ok(evicted) => {
+                    self.ds.lock().unwrap().drop_room(m.room_id);
                     self.hub.send_many(
                         evicted,
                         &ServerMsg::event(Ev::RoomDeleted(nexus_proto::RoomRef {
@@ -688,6 +760,16 @@ impl Gateway {
                 }
                 Err(e) => Err(e),
             },
+            C::MlsGroupCreated(m) => {
+                return self.mls_reply(id, a, m.room_id, |ds, now| {
+                    ds.group_created(m.room_id, a.device_id, m.group_info, now)
+                });
+            }
+            C::MlsCommit(m) => {
+                return self.mls_reply(id, a, m.room_id, |ds, now| {
+                    ds.commit(m.room_id, a.device_id, m.epoch, m.commit, m.group_info, now)
+                });
+            }
             _ => unreachable!("not a room message"),
         };
         match r {
@@ -709,6 +791,40 @@ impl Gateway {
                         tracing::error!("db error: {err}");
                         "internal"
                     }
+                };
+                ServerMsg::error(id, code, e.to_string(), 0)
+            }
+        }
+    }
+}
+
+impl Gateway {
+    /// Ответ на сообщение MLS (автор применяет свой Commit по подтверждению сервера).
+    fn mls_reply(
+        &self,
+        id: u64,
+        a: Authed,
+        room_id: i64,
+        f: impl FnOnce(&mut Ds, u64) -> Result<Vec<crate::mls_ds::Out>, DsError>,
+    ) -> ServerMsg {
+        if self.rooms.room_of(a.device_id) != Some(room_id) {
+            return ServerMsg::error(id, "mls_not_in_room", "вы не в этой комнате", 0);
+        }
+        let now = self.now_ms();
+        let r = f(&mut self.ds.lock().unwrap(), now);
+        match r {
+            Ok(outs) => {
+                // Задания самому автору уйдут после этого ответа: conn_loop пишет ответ раньше,
+                // чем читает очередь событий.
+                self.dispatch(outs);
+                ServerMsg::new(id, S::Ok(Empty {}))
+            }
+            Err(e) => {
+                let code = match e {
+                    DsError::NoSuchOp => "mls_no_such_op",
+                    DsError::StaleEpoch => "mls_stale_epoch",
+                    DsError::TooLarge => "mls_too_large",
+                    DsError::Empty => "mls_empty",
                 };
                 ServerMsg::error(id, code, e.to_string(), 0)
             }

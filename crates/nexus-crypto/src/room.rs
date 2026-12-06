@@ -344,6 +344,58 @@ impl Member {
         self.group_info()
     }
 
+    /// Первый вошедший создаёт группу без внешнего отправителя: сервер NEXUS не участвует в MLS
+    /// (удаление коммитит назначенный сервером участник, см. 08-decisions §8). Возвращает GroupInfo.
+    pub fn create_group(&mut self, now: u64) -> Result<Vec<u8>, RoomError> {
+        let cfg = MlsGroupCreateConfig::builder()
+            .ciphersuite(MLS_CS)
+            .use_ratchet_tree_extension(true)
+            .wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
+            .build();
+        let g = MlsGroup::new(&self.provider, &self.signer, &cfg, self.cwk.clone()).map_err(mls)?;
+        self.group = Some(g);
+        self.on_new_epoch(now, true)?;
+        self.group_info()
+    }
+
+    /// Ключ устройства из собственного сертификата.
+    pub fn device_key(&self) -> Option<[u8; 32]> {
+        BasicCredential::try_from(self.cwk.credential.clone())
+            .ok()
+            .and_then(|c| DeviceCert::from_bytes(c.identity()).ok())
+            .map(|c| c.device_key)
+    }
+
+    /// Лист участника по ключу устройства из его сертификата (сервер называет удаляемого так).
+    pub fn leaf_of_device(&self, device_key: &[u8]) -> Option<u32> {
+        let g = self.group.as_ref()?;
+        g.members()
+            .find(|m| {
+                BasicCredential::try_from(m.credential.clone())
+                    .ok()
+                    .and_then(|c| DeviceCert::from_bytes(c.identity()).ok())
+                    .is_some_and(|cert| cert.device_key.as_slice() == device_key)
+            })
+            .map(|m| m.index.u32())
+    }
+
+    /// Назначенный сервером участник удаляет ушедшего. Применяется только после подтверждения
+    /// сервером ([`Member::confirm_commit`]), при отказе — [`Member::reject_commit`].
+    /// Возвращает Commit и GroupInfo новой эпохи (для следующих входящих).
+    pub fn commit_remove(&mut self, leaf: u32) -> Result<(Vec<u8>, Vec<u8>), RoomError> {
+        let g = self.group.as_mut().ok_or(RoomError::NoGroup)?;
+        let (commit, _, gi) = g
+            .remove_members(&self.provider, &self.signer, &[LeafNodeIndex::new(leaf)])
+            .map_err(mls)?;
+        let gi = gi.ok_or_else(|| RoomError::Mls("no group info in commit".into()))?;
+        Ok((
+            commit.tls_serialize_detached().map_err(mls)?,
+            MlsMessageOut::from(gi)
+                .tls_serialize_detached()
+                .map_err(mls)?,
+        ))
+    }
+
     /// Свежая GroupInfo (с деревом) — сервер раздаёт её тем, кто входит.
     pub fn group_info(&self) -> Result<Vec<u8>, RoomError> {
         let g = self.group.as_ref().ok_or(RoomError::NoGroup)?;
@@ -583,6 +635,44 @@ impl Member {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Комната на 32 устройства по схеме сервера (5b-2): создание без внешнего отправителя,
+    /// входы по External Commit, удаление назначенным участником. GroupInfo и Commit должны
+    /// помещаться в кадр протокола (60 КиБ с запасом).
+    #[test]
+    fn server_driven_room_of_32_fits_protocol_frame() {
+        let mut ms: Vec<Member> = (0..32)
+            .map(|i| Member::new(&format!("d{i}"), KeyPolicy::default()))
+            .collect();
+        let mut gi = ms[0].create_group(0).unwrap();
+        let (mut max_gi, mut max_commit) = (gi.len(), 0);
+        for i in 1..32 {
+            let commit = ms[i].join_external(&gi, i as u64).unwrap();
+            max_commit = max_commit.max(commit.len());
+            for m in ms.iter_mut().take(i) {
+                m.handle(&commit, i as u64).unwrap();
+            }
+            gi = ms[i].group_info().unwrap();
+            max_gi = max_gi.max(gi.len());
+        }
+        let key = ms[5].device_key().unwrap();
+        let leaf = ms[0].leaf_of_device(&key).unwrap();
+        let (commit, gi2) = ms[0].commit_remove(leaf).unwrap();
+        ms[0].confirm_commit(100).unwrap();
+        for (j, m) in ms.iter_mut().enumerate().skip(1) {
+            if j != 5 {
+                m.handle(&commit, 100).unwrap();
+            }
+        }
+        assert_eq!(ms[0].member_count(), 31);
+        assert_eq!(ms[1].epoch(), ms[0].epoch());
+        println!(
+            "32 members: group_info max {max_gi} B, join commit max {max_commit} B, remove commit {} B, gi after remove {} B",
+            commit.len(),
+            gi2.len()
+        );
+        assert!(max_gi < 60 * 1024 && max_commit < 60 * 1024);
+    }
 
     fn now() -> u64 {
         1_000
