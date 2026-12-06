@@ -1735,6 +1735,7 @@ dependencies = [
  "libc",
  "nexus-client-core",
  "nexus-common",
+ "nexus-crypto",
  "nexus-proto",
  "nexus-rtp",
  "nexus-sfu",

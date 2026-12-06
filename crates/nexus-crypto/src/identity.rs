@@ -95,7 +95,7 @@ impl RecoveryPhrase {
         positions
             .iter()
             .zip(answers)
-            .all(|(&p, a)| p >= 1 && p <= 12 && words[p - 1] == a.trim().to_lowercase())
+            .all(|(&p, a)| (1..=12).contains(&p) && words[p - 1] == a.trim().to_lowercase())
     }
 
     /// Вывод ключей аккаунта.
