@@ -1686,3 +1686,124 @@ async fn direct_messages_transport_over_network() {
         .unwrap();
     assert_eq!(err_code(&r), "dm_not_allowed");
 }
+
+/// Сквозное E2EE ЛС через сервер: KeyPackage → новая группа → Commit (эпоха 0) → Welcome →
+/// сообщения в обе стороны → «доставлено» → архив AAK. Сервер видит только шифртекст.
+#[tokio::test]
+async fn encrypted_direct_messages_end_to_end() {
+    use nexus_crypto::dm::DmDevice;
+    use nexus_proto::{ClaimKeyPackages, DmAck, DmSend, UploadKeyPackages, event::Kind as Ev};
+    let s = start(GatewayLimits::default()).await;
+    let (ka, kb) = (key(), key());
+    let ta = register(&s, "nina", 101, &ka).await;
+    let tb = register(&s, "oleg", 102, &kb).await;
+    let (mut a, ra) = resume(&s, &ta, &ka).await;
+    let (mut b, rb) = resume(&s, &tb, &kb).await;
+    let (S::Authenticated(ida), S::Authenticated(idb)) = (ra, rb) else {
+        panic!()
+    };
+    // Ключи аккаунтов (в приложении выводятся из фразы).
+    let (acc_a, acc_b) = (key(), key());
+    let da = DmDevice::for_account(&acc_a, ka.verifying_key().to_bytes(), "nina-pc");
+    let db = DmDevice::for_account(&acc_b, kb.verifying_key().to_bytes(), "oleg-pc");
+    let wait_dm = async |c: &mut nexus_client_core::net::Connection| loop {
+        let e = tokio::time::timeout(Duration::from_secs(5), c.next_event())
+            .await
+            .expect("event")
+            .unwrap();
+        if let Ev::DmIncoming(i) = e {
+            break i;
+        }
+    };
+
+    // Олег выкладывает KeyPackage; Нина берёт их и начинает переписку.
+    b.request(C::UploadKeyPackages(UploadKeyPackages {
+        packages: db.key_packages(5).unwrap(),
+        last_resort: db.last_resort_key_package().unwrap(),
+    }))
+    .await
+    .unwrap();
+    let S::KeyPackages(kp) = a
+        .request(C::ClaimKeyPackages(ClaimKeyPackages {
+            account_ids: vec![ida.account_id, idb.account_id],
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let kps: Vec<Vec<u8>> = kp.items.into_iter().map(|i| i.data).collect();
+    let (mut ca, commit, welcome) = da
+        .start_conversation(acc_b.verifying_key().to_bytes(), &kps)
+        .unwrap();
+    let send = |kind: i32, epoch: u64, data: Vec<u8>, to: Vec<i64>, peer: i64| {
+        C::DmSend(DmSend {
+            peer_account: peer,
+            kind,
+            epoch,
+            data,
+            to_devices: to,
+        })
+    };
+    assert!(matches!(
+        a.request(send(2, 0, commit, vec![], idb.account_id))
+            .await
+            .unwrap(),
+        S::DmSent(_)
+    ));
+    ca.confirm(&da).unwrap();
+    assert!(matches!(
+        a.request(send(3, 1, welcome, vec![idb.device_id], idb.account_id))
+            .await
+            .unwrap(),
+        S::DmSent(_)
+    ));
+    let m = ca.encrypt(&da, b"Privet, Oleg!").unwrap();
+    assert!(
+        !m.windows(5).any(|w| w == b"Oleg!"),
+        "на сервер уходит только шифртекст"
+    );
+    let S::DmSent(sent) = a
+        .request(send(1, 1, m, vec![], idb.account_id))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+
+    // Олег: Commit (не для него — он ещё не в группе), Welcome, сообщение.
+    let mut cb = None;
+    let mut acks = Vec::new();
+    let mut text = None;
+    while text.is_none() {
+        let i = wait_dm(&mut b).await;
+        acks.push(i.id);
+        match i.kind {
+            2 => {}
+            3 => cb = Some(db.join_conversation(&i.data).unwrap()),
+            1 => {
+                let r = cb.as_mut().unwrap().handle(&db, &i.data).unwrap().unwrap();
+                assert_eq!(r.sender.device_name, "nina-pc");
+                text = Some(r.payload);
+            }
+            _ => unreachable!(),
+        }
+    }
+    assert_eq!(text.unwrap(), b"Privet, Oleg!");
+    b.request(C::DmAck(DmAck { ids: acks })).await.unwrap();
+    // Ответ Олега доходит до Нины.
+    let mut cb = cb.unwrap();
+    let r = cb.encrypt(&db, b"Privet, Nina").unwrap();
+    assert!(matches!(
+        b.request(send(1, 1, r, vec![], ida.account_id))
+            .await
+            .unwrap(),
+        S::DmSent(_)
+    ));
+    let i = wait_dm(&mut a).await;
+    assert_eq!(
+        ca.handle(&da, &i.data).unwrap().unwrap().payload,
+        b"Privet, Nina"
+    );
+    let _ = sent;
+}

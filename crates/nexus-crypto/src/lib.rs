@@ -7,6 +7,8 @@
 
 pub mod archive;
 pub mod device;
+#[cfg(feature = "client")]
+pub mod dm;
 pub mod identity;
 #[cfg(feature = "client")]
 pub mod link;

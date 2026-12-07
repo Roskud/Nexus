@@ -208,7 +208,13 @@ async fn thirty_two_talkers_regression() {
         .collect();
     lat.sort_unstable();
     let p99 = lat[lat.len() * 99 / 100];
-    assert!(p99 < 100_000, "p99 {p99} мкс");
+    // Отладочная сборка str0m в разы медленнее; настоящие цифры — пример `talkers` (release).
+    let limit = if cfg!(debug_assertions) {
+        300_000
+    } else {
+        50_000
+    };
+    assert!(p99 < limit, "p99 {p99} мкс");
     let back: u64 = clients
         .iter()
         .map(|c| c.received.lock().unwrap().seq_backwards)

@@ -51,7 +51,7 @@ pub enum RoomError {
     Untrusted(String),
 }
 
-fn mls<E: std::fmt::Debug>(e: E) -> RoomError {
+pub(crate) fn mls<E: std::fmt::Debug>(e: E) -> RoomError {
     RoomError::Mls(format!("{e:?}"))
 }
 
@@ -59,7 +59,7 @@ fn sf<E: std::fmt::Debug>(e: E) -> RoomError {
     RoomError::Sframe(format!("{e:?}"))
 }
 
-fn join_config() -> MlsGroupJoinConfig {
+pub(crate) fn join_config() -> MlsGroupJoinConfig {
     MlsGroupJoinConfig::builder()
         .use_ratchet_tree_extension(true)
         .wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
@@ -73,7 +73,7 @@ pub fn new_mls_signer() -> SignatureKeyPair {
 
 /// Проверка участника группы: учётные данные — сертификат устройства, подписанный ключом аккаунта;
 /// ключ подписи листа MLS совпадает с вписанным в сертификат; аккаунт принимает приложение.
-fn validate_member(
+pub(crate) fn validate_member(
     credential: &Credential,
     signature_key: &[u8],
     verifier: &AccountVerifier,
