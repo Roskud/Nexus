@@ -171,6 +171,33 @@ pub const MIGRATIONS: &[&str] = &[
         expires_at  INTEGER
     );
     "#,
+    // v6: друзья, заявки, блокировки, статусы, приватность ЛС (этап 7a).
+    r#"
+    CREATE TABLE friend_requests (
+        from_id     INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        to_id       INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        created_at  INTEGER NOT NULL,
+        PRIMARY KEY (from_id, to_id)
+    );
+    CREATE INDEX friend_requests_to ON friend_requests(to_id);
+    CREATE TABLE friends (
+        a           INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,  -- a < b
+        b           INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        since       INTEGER NOT NULL,
+        PRIMARY KEY (a, b)
+    );
+    CREATE INDEX friends_b ON friends(b);
+    CREATE TABLE blocks (
+        blocker     INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        blocked     INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        created_at  INTEGER NOT NULL,
+        PRIMARY KEY (blocker, blocked)
+    );
+    CREATE INDEX blocks_blocked ON blocks(blocked);
+    ALTER TABLE accounts ADD COLUMN status TEXT NOT NULL DEFAULT 'online';      -- online | away | dnd | invisible
+    ALTER TABLE accounts ADD COLUMN status_text TEXT NOT NULL DEFAULT '';       -- свой статус (Custom)
+    ALTER TABLE accounts ADD COLUMN dm_friends_only INTEGER NOT NULL DEFAULT 0; -- ЛС: 0 — от всех, 1 — только от друзей
+    "#,
 ];
 
 fn configure(conn: &Connection) -> rusqlite::Result<()> {

@@ -26,7 +26,7 @@ pub struct ClientMsg {
     pub request_id: u64,
     #[prost(
         oneof = "client_msg::Body",
-        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43"
+        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49"
     )]
     pub body: Option<client_msg::Body>,
 }
@@ -116,6 +116,22 @@ pub mod client_msg {
         /// Действие модерации (этап 6b). Ответ — `Ok`.
         #[prost(message, tag = "43")]
         Moderate(Moderate),
+        /// Друзья (этап 7a). Найти пользователя по имени. Ответ — `Users`.
+        #[prost(message, tag = "44")]
+        FindUser(FindUser),
+        /// Имена и статусы по номерам (например, участников комнаты). Ответ — `Users`.
+        #[prost(message, tag = "45")]
+        LookupUsers(LookupUsers),
+        /// Заявка, ответ на заявку, удаление из друзей, блокировка. Ответ — `Ok`.
+        #[prost(message, tag = "46")]
+        FriendAction(FriendAction),
+        /// Друзья, заявки, блокировки и свои настройки. Ответ — `SocialList`.
+        #[prost(message, tag = "47")]
+        ListSocial(Empty),
+        #[prost(message, tag = "48")]
+        SetStatus(SetStatus),
+        #[prost(message, tag = "49")]
+        SetDmPrivacy(SetDmPrivacy),
     }
 }
 
@@ -125,7 +141,7 @@ pub struct ServerMsg {
     pub request_id: u64,
     #[prost(
         oneof = "server_msg::Body",
-        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26"
+        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28"
     )]
     pub body: Option<server_msg::Body>,
 }
@@ -171,6 +187,10 @@ pub mod server_msg {
         RoomMessageSent(RoomMessageSent),
         #[prost(message, tag = "26")]
         RoomMessages(RoomMessages),
+        #[prost(message, tag = "27")]
+        Users(Users),
+        #[prost(message, tag = "28")]
+        SocialList(SocialList),
     }
 }
 
@@ -436,6 +456,94 @@ pub struct RoomSignal {
     pub from_account: i64,
 }
 
+#[derive(Clone, PartialEq, Message)]
+pub struct FindUser {
+    #[prost(string, tag = "1")]
+    pub username: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct LookupUsers {
+    /// До 200.
+    #[prost(int64, repeated, tag = "1")]
+    pub ids: Vec<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum FriendOp {
+    Unspecified = 0,
+    Request = 1,
+    Accept = 2,
+    Decline = 3,
+    /// Отозвать свою заявку.
+    Cancel = 4,
+    Remove = 5,
+    Block = 6,
+    Unblock = 7,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct FriendAction {
+    #[prost(enumeration = "FriendOp", tag = "1")]
+    pub op: i32,
+    #[prost(int64, tag = "2")]
+    pub account_id: i64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SetStatus {
+    /// "online" | "away" | "dnd" | "invisible"
+    #[prost(string, tag = "1")]
+    pub status: String,
+    /// Свой статус (Custom), до 128 символов.
+    #[prost(string, tag = "2")]
+    pub text: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SetDmPrivacy {
+    #[prost(bool, tag = "1")]
+    pub friends_only: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct UserInfo {
+    #[prost(int64, tag = "1")]
+    pub id: i64,
+    #[prost(string, tag = "2")]
+    pub username: String,
+    /// "online" | "away" | "dnd" | "offline" (статус виден только друзьям; Invisible = "offline").
+    #[prost(string, tag = "3")]
+    pub status: String,
+    #[prost(string, tag = "4")]
+    pub status_text: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Users {
+    #[prost(message, repeated, tag = "1")]
+    pub users: Vec<UserInfo>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SocialList {
+    #[prost(message, repeated, tag = "1")]
+    pub friends: Vec<UserInfo>,
+    #[prost(message, repeated, tag = "2")]
+    pub incoming: Vec<UserInfo>,
+    #[prost(message, repeated, tag = "3")]
+    pub outgoing: Vec<UserInfo>,
+    #[prost(message, repeated, tag = "4")]
+    pub blocked: Vec<UserInfo>,
+    #[prost(string, tag = "5")]
+    pub my_status: String,
+    #[prost(string, tag = "6")]
+    pub my_status_text: String,
+    #[prost(bool, tag = "7")]
+    pub dm_friends_only: bool,
+}
+
 /// Действия модерации.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
 #[repr(i32)]
@@ -520,7 +628,7 @@ pub struct MediaSlot {
 pub struct Event {
     #[prost(
         oneof = "event::Kind",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15"
     )]
     pub kind: Option<event::Kind>,
 }
@@ -559,6 +667,12 @@ pub mod event {
         RoomSignal(RoomSignal),
         #[prost(message, tag = "13")]
         ModerationNotice(ModerationNotice),
+        /// Друзья или заявки изменились — перечитать `ListSocial`.
+        #[prost(message, tag = "14")]
+        SocialChanged(Empty),
+        /// Друг сменил статус или вошёл/вышел.
+        #[prost(message, tag = "15")]
+        Presence(UserInfo),
     }
 }
 
@@ -878,6 +992,12 @@ mod tests {
                 action: ModAction::Ban as i32,
                 ..Default::default()
             }),
+            C::FindUser(FindUser::default()),
+            C::LookupUsers(LookupUsers::default()),
+            C::FriendAction(FriendAction::default()),
+            C::ListSocial(Empty {}),
+            C::SetStatus(SetStatus::default()),
+            C::SetDmPrivacy(SetDmPrivacy::default()),
         ];
         for b in clients {
             let m = ClientMsg::new(1, b);
@@ -900,6 +1020,8 @@ mod tests {
             S::MediaAnswer(Sdp::default()),
             S::RoomMessageSent(RoomMessageSent::default()),
             S::RoomMessages(RoomMessages::default()),
+            S::Users(Users::default()),
+            S::SocialList(SocialList::default()),
             S::Event(Event {
                 kind: Some(event::Kind::RoomsChanged(Empty {})),
             }),
@@ -918,6 +1040,8 @@ mod tests {
             event::Kind::RoomMessageDeleted(RoomMessageDeleted::default()),
             event::Kind::RoomSignal(RoomSignal::default()),
             event::Kind::ModerationNotice(ModerationNotice::default()),
+            event::Kind::SocialChanged(Empty {}),
+            event::Kind::Presence(UserInfo::default()),
         ];
         for k in kinds {
             let m = ServerMsg::event(k);

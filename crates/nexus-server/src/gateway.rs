@@ -28,6 +28,8 @@ use crate::mls_ds::{Ds, DsError};
 use crate::moderation::{Action, ModError, Moderation};
 use crate::rooms::Role;
 use crate::rooms::{RoomError, RoomService};
+use crate::social::{Social, SocialError, Status};
+use nexus_proto::FriendOp;
 use nexus_proto::ModAction;
 use nexus_proto::event::Kind as Ev;
 use nexus_sfu::{SfuError, SfuEvent, SfuHandle};
@@ -82,6 +84,7 @@ pub struct Gateway {
     /// Чат комнат (отдельная БД, 24 ч).
     chat: std::sync::OnceLock<Arc<RoomChat>>,
     moderation: Arc<Moderation>,
+    social: Arc<Social>,
     /// Последняя проверка истёкших mute (unix-время).
     mute_check: Mutex<i64>,
 }
@@ -154,6 +157,7 @@ impl Gateway {
             sfu: std::sync::OnceLock::new(),
             chat: std::sync::OnceLock::new(),
             moderation: Arc::new(Moderation::new(auth.db().clone(), clock.clone())),
+            social: Arc::new(Social::new(auth.db().clone(), clock.clone())),
             mute_check: Mutex::new(clock.now()),
             started: std::time::Instant::now(),
             auth,
@@ -290,6 +294,9 @@ impl Gateway {
                 && let Some(a) = st.authed
             {
                 self.leave_room(a);
+                if self.hub.devices_of(a.account_id).is_empty() {
+                    self.push_presence(a.account_id);
+                }
             }
         }
     }
@@ -408,6 +415,39 @@ impl Gateway {
         self.dispatch(outs);
     }
 
+    /// Сообщить друзьям, как они теперь видят `account` (вход, выход, смена статуса).
+    fn push_presence(&self, account: i64) {
+        let (social, hub) = (self.social.clone(), self.hub.clone());
+        tokio::spawn(async move {
+            let Ok(friends) = social.friends_of(account).await else {
+                return;
+            };
+            for f in friends {
+                let devices = hub.devices_of(f);
+                if devices.is_empty() {
+                    continue;
+                }
+                let online = |id: i64| !hub.devices_of(id).is_empty();
+                if let Ok(v) = social.view(f, vec![account], online).await
+                    && let Some(u) = v.into_iter().next()
+                {
+                    hub.send_many(devices, &ServerMsg::event(Ev::Presence(user_info(u))));
+                }
+            }
+        });
+    }
+
+    fn social_changed(&self, accounts: &[i64]) {
+        let ev = ServerMsg::event(Ev::SocialChanged(Empty {}));
+        for &a in accounts {
+            self.hub.send_many(self.hub.devices_of(a), &ev);
+        }
+    }
+
+    pub fn social(&self) -> &Arc<Social> {
+        &self.social
+    }
+
     pub fn moderation(&self) -> &Arc<Moderation> {
         &self.moderation
     }
@@ -487,8 +527,12 @@ impl Gateway {
         loop {
             // Подписка на события после успешного входа по сессии.
             if let (Some(a), None) = (st.authed, &st.events) {
+                let first = self.hub.devices_of(a.account_id).is_empty();
                 let (s, r) = self.hub.register(a.device_id, a.account_id);
                 st.events = Some((s, r, a.device_id));
+                if first {
+                    self.push_presence(a.account_id);
+                }
             }
             let next = tokio::select! {
                 n = tokio::time::timeout(self.limits.idle_timeout, rx.next()) => n.map_err(|_| "idle timeout")?,
@@ -582,6 +626,20 @@ impl Gateway {
         ) {
             return self.handle_room(id, body, st).await;
         }
+        if matches!(
+            body,
+            C::FindUser(_)
+                | C::LookupUsers(_)
+                | C::FriendAction(_)
+                | C::ListSocial(_)
+                | C::SetStatus(_)
+                | C::SetDmPrivacy(_)
+        ) {
+            let Some(a) = st.authed else {
+                return unauth(id);
+            };
+            return self.handle_social(id, a, body).await;
+        }
         let r: Result<S, AuthError> = match body {
             C::Hello(h) => {
                 if h.protocol_version != PROTOCOL_VERSION {
@@ -615,7 +673,13 @@ impl Gateway {
             | C::DeleteRoomMessage(_)
             | C::RoomHistory(_)
             | C::RoomSignal(_)
-            | C::Moderate(_) => unreachable!("room messages are handled by handle_room"),
+            | C::Moderate(_)
+            | C::FindUser(_)
+            | C::LookupUsers(_)
+            | C::FriendAction(_)
+            | C::ListSocial(_)
+            | C::SetStatus(_)
+            | C::SetDmPrivacy(_) => unreachable!("room messages are handled by handle_room"),
             C::RegisterStart(r) => self
                 .auth
                 .start_registration(&r.username, &r.password, ip)
@@ -1324,6 +1388,111 @@ impl Gateway {
         };
         let msg = ServerMsg::error(0, "banned", err.to_string(), 0);
         self.hub.send_many(self.hub.devices_of(account), &msg);
+    }
+}
+
+fn user_info(u: crate::social::UserView) -> nexus_proto::UserInfo {
+    nexus_proto::UserInfo {
+        id: u.id,
+        username: u.username,
+        status: u.status,
+        status_text: u.status_text,
+    }
+}
+
+impl Gateway {
+    async fn handle_social(&self, id: u64, a: Authed, body: C) -> ServerMsg {
+        let me = a.account_id;
+        let sc = &self.social;
+        let hub = self.hub.clone();
+        let online = move |x: i64| !hub.devices_of(x).is_empty();
+        let users = |v: Vec<crate::social::UserView>| {
+            S::Users(nexus_proto::Users {
+                users: v.into_iter().map(user_info).collect(),
+            })
+        };
+        let r: Result<S, SocialError> = async {
+            Ok(match body {
+                C::FindUser(f) => {
+                    let uid = sc.find(&f.username).await?;
+                    users(sc.view(me, vec![uid], &online).await?)
+                }
+                C::LookupUsers(l) => {
+                    let mut ids = l.ids;
+                    ids.truncate(200);
+                    users(sc.view(me, ids, &online).await?)
+                }
+                C::FriendAction(f) => {
+                    let t = f.account_id;
+                    let touched = match FriendOp::try_from(f.op).unwrap_or(FriendOp::Unspecified) {
+                        FriendOp::Request => sc.request(me, t).await?,
+                        FriendOp::Accept => sc.respond(me, t, true).await?,
+                        FriendOp::Decline => sc.respond(me, t, false).await?,
+                        FriendOp::Cancel => sc.cancel(me, t).await?,
+                        FriendOp::Remove => sc.remove_friend(me, t).await?,
+                        // О блокировке заблокированный не узнаёт: уведомляем только себя, но у
+                        // него пропадает дружба — тихо пересчитаем его список при следующем запросе.
+                        FriendOp::Block => {
+                            sc.block(me, t).await?;
+                            crate::social::Touched(vec![me])
+                        }
+                        FriendOp::Unblock => sc.unblock(me, t).await?,
+                        FriendOp::Unspecified => return Err(SocialError::NotAllowed),
+                    };
+                    self.social_changed(&touched.0);
+                    // Новая дружба — сразу показать друг другу статусы.
+                    for &x in &touched.0 {
+                        self.push_presence(x);
+                    }
+                    S::Ok(Empty {})
+                }
+                C::ListSocial(_) => {
+                    let l = sc.list(me, &online).await?;
+                    let (st, text, fo) = sc.my_settings(me).await?;
+                    let conv =
+                        |v: Vec<crate::social::UserView>| v.into_iter().map(user_info).collect();
+                    S::SocialList(nexus_proto::SocialList {
+                        friends: conv(l.friends),
+                        incoming: conv(l.incoming),
+                        outgoing: conv(l.outgoing),
+                        blocked: conv(l.blocked),
+                        my_status: st,
+                        my_status_text: text,
+                        dm_friends_only: fo,
+                    })
+                }
+                C::SetStatus(st) => {
+                    let status = Status::parse(&st.status).ok_or(SocialError::BadStatus)?;
+                    sc.set_status(me, status, &st.text).await?;
+                    self.push_presence(me);
+                    S::Ok(Empty {})
+                }
+                C::SetDmPrivacy(p) => {
+                    sc.set_dm_friends_only(me, p.friends_only).await?;
+                    S::Ok(Empty {})
+                }
+                _ => unreachable!("not a social message"),
+            })
+        }
+        .await;
+        match r {
+            Ok(b) => ServerMsg::new(id, b),
+            Err(e) => {
+                let code = match &e {
+                    SocialError::NotFound => "not_found",
+                    SocialError::NotAllowed => "not_allowed",
+                    SocialError::AlreadyFriends => "already_friends",
+                    SocialError::AlreadyRequested => "already_requested",
+                    SocialError::TooManyRequests => "too_many_requests",
+                    SocialError::BadStatus => "bad_status",
+                    SocialError::Db(err) => {
+                        tracing::error!("social db: {err}");
+                        "internal"
+                    }
+                };
+                ServerMsg::error(id, code, e.to_string(), 0)
+            }
+        }
     }
 }
 

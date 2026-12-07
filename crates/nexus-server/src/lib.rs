@@ -14,6 +14,7 @@ pub mod metrics;
 pub mod mls_ds;
 pub mod moderation;
 pub mod rooms;
+pub mod social;
 pub mod systemd;
 pub mod telegram;
 pub mod tls;

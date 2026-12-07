@@ -1351,3 +1351,133 @@ async fn device_ban_survives_account_deletion() {
         "номер аккаунта переиспользован: {new_id} <= {id}"
     );
 }
+
+/// Друзья по сети: поиск, заявка, принятие, статусы друзьям, Invisible, выход из сети, блокировка.
+#[tokio::test]
+async fn friends_and_presence_over_network() {
+    use nexus_proto::{FindUser, FriendAction, FriendOp, SetStatus, event::Kind as Ev};
+    let s = start(GatewayLimits::default()).await;
+    let (ka, kb) = (key(), key());
+    let ta = register(&s, "anya", 71, &ka).await;
+    let tb = register(&s, "borya", 72, &kb).await;
+    let (mut a, _) = resume(&s, &ta, &ka).await;
+    let (mut b, rb) = resume(&s, &tb, &kb).await;
+    let S::Authenticated(idb) = rb else { panic!() };
+    let wait = async |c: &mut nexus_client_core::net::Connection, pred: &dyn Fn(&Ev) -> bool| loop {
+        let e = tokio::time::timeout(Duration::from_secs(5), c.next_event())
+            .await
+            .expect("event")
+            .unwrap();
+        if pred(&e) {
+            break e;
+        }
+    };
+    let S::Users(u) = a
+        .request(C::FindUser(FindUser {
+            username: "Borya".into(),
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(u.users[0].id, idb.account_id);
+    assert_eq!(u.users[0].status, "offline", "статус не друга скрыт");
+    let act = |op: FriendOp, id: i64| {
+        C::FriendAction(FriendAction {
+            op: op as i32,
+            account_id: id,
+        })
+    };
+    assert!(matches!(
+        a.request(act(FriendOp::Request, idb.account_id))
+            .await
+            .unwrap(),
+        S::Ok(_)
+    ));
+    wait(&mut b, &|e| matches!(e, Ev::SocialChanged(_))).await;
+    let S::SocialList(l) = b.request(C::ListSocial(Empty {})).await.unwrap() else {
+        panic!()
+    };
+    let ida = l.incoming[0].id;
+    assert_eq!(l.incoming[0].username, "anya");
+    assert!(matches!(
+        b.request(act(FriendOp::Accept, ida)).await.unwrap(),
+        S::Ok(_)
+    ));
+    // Теперь Аня видит Борю в сети.
+    let Ev::Presence(p) = wait(
+        &mut a,
+        &|e| matches!(e, Ev::Presence(p) if p.id == idb.account_id),
+    )
+    .await
+    else {
+        panic!()
+    };
+    assert_eq!(p.status, "online");
+
+    // Свой статус и «невидимка».
+    let set = |st: &str, t: &str| {
+        C::SetStatus(SetStatus {
+            status: st.into(),
+            text: t.into(),
+        })
+    };
+    assert!(matches!(
+        a.request(set("away", "в игре")).await.unwrap(),
+        S::Ok(_)
+    ));
+    let Ev::Presence(p) = wait(
+        &mut b,
+        &|e| matches!(e, Ev::Presence(p) if p.status == "away"),
+    )
+    .await
+    else {
+        panic!()
+    };
+    assert_eq!((p.id, p.status_text.as_str()), (ida, "в игре"));
+    assert!(matches!(
+        a.request(set("invisible", "")).await.unwrap(),
+        S::Ok(_)
+    ));
+    wait(
+        &mut b,
+        &|e| matches!(e, Ev::Presence(p) if p.status == "offline"),
+    )
+    .await;
+    assert_eq!(
+        err_code(&a.request(set("sleeping", "")).await.unwrap()),
+        "bad_status"
+    );
+
+    // Боря выходит из сети — Аня видит «не в сети».
+    assert!(matches!(
+        a.request(set("online", "")).await.unwrap(),
+        S::Ok(_)
+    ));
+    drop(b);
+    wait(
+        &mut a,
+        &|e| matches!(e, Ev::Presence(p) if p.id == idb.account_id && p.status == "offline"),
+    )
+    .await;
+
+    // Блокировка: дружба исчезает, заявку отправить нельзя.
+    let (mut b, _) = resume(&s, &tb, &kb).await;
+    assert!(matches!(
+        b.request(act(FriendOp::Block, ida)).await.unwrap(),
+        S::Ok(_)
+    ));
+    let S::SocialList(l) = a.request(C::ListSocial(Empty {})).await.unwrap() else {
+        panic!()
+    };
+    assert!(l.friends.is_empty());
+    assert_eq!(
+        err_code(
+            &a.request(act(FriendOp::Request, idb.account_id))
+                .await
+                .unwrap()
+        ),
+        "not_allowed"
+    );
+}
