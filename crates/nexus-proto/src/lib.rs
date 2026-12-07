@@ -26,7 +26,7 @@ pub struct ClientMsg {
     pub request_id: u64,
     #[prost(
         oneof = "client_msg::Body",
-        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49"
+        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57"
     )]
     pub body: Option<client_msg::Body>,
 }
@@ -132,6 +132,30 @@ pub mod client_msg {
         SetStatus(SetStatus),
         #[prost(message, tag = "49")]
         SetDmPrivacy(SetDmPrivacy),
+        /// Личные сообщения (этап 7b). Выложить KeyPackage своего устройства. Ответ — `KeyPackageCount`.
+        #[prost(message, tag = "50")]
+        UploadKeyPackages(UploadKeyPackages),
+        /// По KeyPackage на каждое доверенное устройство аккаунтов. Ответ — `KeyPackages`.
+        #[prost(message, tag = "51")]
+        ClaimKeyPackages(ClaimKeyPackages),
+        /// Транспортное сообщение MLS собеседнику (сообщение, Commit, Welcome). Ответ — `DmSent`.
+        #[prost(message, tag = "52")]
+        DmSend(DmSend),
+        /// Неполученное этим устройством. Ответ — `DmBatch`.
+        #[prost(message, tag = "53")]
+        DmFetch(DmFetch),
+        /// Подтвердить получение (сервер удалит из очереди). Ответ — `Ok`.
+        #[prost(message, tag = "54")]
+        DmAck(DmAck),
+        /// Копии в свой архив (зашифрованы ключом AAK). Ответ — `Ok`.
+        #[prost(message, tag = "55")]
+        ArchivePut(ArchiveEntries),
+        /// Страница своего архива. Ответ — `ArchiveEntries`.
+        #[prost(message, tag = "56")]
+        ArchiveFetch(ArchiveFetch),
+        /// Удалить сообщение: у всех (только отправитель) или у себя. Ответ — `Ok`.
+        #[prost(message, tag = "57")]
+        DmDelete(DmDelete),
     }
 }
 
@@ -141,7 +165,7 @@ pub struct ServerMsg {
     pub request_id: u64,
     #[prost(
         oneof = "server_msg::Body",
-        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28"
+        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33"
     )]
     pub body: Option<server_msg::Body>,
 }
@@ -191,6 +215,16 @@ pub mod server_msg {
         Users(Users),
         #[prost(message, tag = "28")]
         SocialList(SocialList),
+        #[prost(message, tag = "29")]
+        KeyPackageCount(KeyPackageCount),
+        #[prost(message, tag = "30")]
+        KeyPackages(KeyPackages),
+        #[prost(message, tag = "31")]
+        DmSent(DmSent),
+        #[prost(message, tag = "32")]
+        DmBatch(DmBatch),
+        #[prost(message, tag = "33")]
+        ArchiveEntries(ArchiveEntries),
     }
 }
 
@@ -544,6 +578,156 @@ pub struct SocialList {
     pub dm_friends_only: bool,
 }
 
+#[derive(Clone, PartialEq, Message)]
+pub struct UploadKeyPackages {
+    #[prost(bytes = "vec", repeated, tag = "1")]
+    pub packages: Vec<Vec<u8>>,
+    /// Новый резервный KeyPackage (не расходуется); пусто — оставить прежний.
+    #[prost(bytes = "vec", tag = "2")]
+    pub last_resort: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct KeyPackageCount {
+    /// Сколько обычных KeyPackage осталось у устройства.
+    #[prost(uint32, tag = "1")]
+    pub count: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ClaimKeyPackages {
+    #[prost(int64, repeated, tag = "1")]
+    pub account_ids: Vec<i64>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct KeyPackageItem {
+    #[prost(int64, tag = "1")]
+    pub account_id: i64,
+    #[prost(int64, tag = "2")]
+    pub device_id: i64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct KeyPackages {
+    #[prost(message, repeated, tag = "1")]
+    pub items: Vec<KeyPackageItem>,
+}
+
+/// Вид транспортного сообщения ЛС: 1 — сообщение, 2 — Commit, 3 — Welcome.
+#[derive(Clone, PartialEq, Message)]
+pub struct DmSend {
+    #[prost(int64, tag = "1")]
+    pub peer_account: i64,
+    #[prost(int32, tag = "2")]
+    pub kind: i32,
+    /// Эпоха MLS (для Commit сервер принимает только текущую эпоху пары).
+    #[prost(uint64, tag = "3")]
+    pub epoch: u64,
+    #[prost(bytes = "vec", tag = "4")]
+    pub data: Vec<u8>,
+    /// Для Welcome — каким устройствам.
+    #[prost(int64, repeated, tag = "5")]
+    pub to_devices: Vec<i64>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct DmSent {
+    #[prost(int64, tag = "1")]
+    pub message_id: i64,
+    #[prost(int64, tag = "2")]
+    pub created_at: i64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct DmItem {
+    #[prost(int64, tag = "1")]
+    pub id: i64,
+    /// Собеседник (с точки зрения получателя).
+    #[prost(int64, tag = "2")]
+    pub peer_account: i64,
+    #[prost(int64, tag = "3")]
+    pub from_account: i64,
+    #[prost(int64, tag = "4")]
+    pub from_device: i64,
+    #[prost(int32, tag = "5")]
+    pub kind: i32,
+    #[prost(uint64, tag = "6")]
+    pub epoch: u64,
+    #[prost(bytes = "vec", tag = "7")]
+    pub data: Vec<u8>,
+    #[prost(int64, tag = "8")]
+    pub created_at: i64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct DmFetch {
+    #[prost(int64, tag = "1")]
+    pub after_id: i64,
+    #[prost(uint32, tag = "2")]
+    pub limit: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct DmBatch {
+    #[prost(message, repeated, tag = "1")]
+    pub items: Vec<DmItem>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct DmAck {
+    #[prost(int64, repeated, tag = "1")]
+    pub ids: Vec<i64>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ArchiveEntry {
+    #[prost(int64, tag = "1")]
+    pub message_id: i64,
+    #[prost(int64, tag = "2")]
+    pub peer_account: i64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub data: Vec<u8>,
+    /// Заполняет сервер при выдаче.
+    #[prost(int64, tag = "4")]
+    pub created_at: i64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ArchiveEntries {
+    #[prost(message, repeated, tag = "1")]
+    pub items: Vec<ArchiveEntry>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ArchiveFetch {
+    /// 0 — все собеседники.
+    #[prost(int64, tag = "1")]
+    pub peer_account: i64,
+    #[prost(int64, tag = "2")]
+    pub before_id: i64,
+    #[prost(uint32, tag = "3")]
+    pub limit: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct DmDelete {
+    #[prost(int64, tag = "1")]
+    pub message_id: i64,
+    #[prost(bool, tag = "2")]
+    pub for_all: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct DmRef {
+    #[prost(int64, tag = "1")]
+    pub message_id: i64,
+    #[prost(int64, tag = "2")]
+    pub peer_account: i64,
+}
+
 /// Действия модерации.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
 #[repr(i32)]
@@ -628,7 +812,7 @@ pub struct MediaSlot {
 pub struct Event {
     #[prost(
         oneof = "event::Kind",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19"
     )]
     pub kind: Option<event::Kind>,
 }
@@ -673,6 +857,18 @@ pub mod event {
         /// Друг сменил статус или вошёл/вышел.
         #[prost(message, tag = "15")]
         Presence(UserInfo),
+        /// Новое транспортное сообщение ЛС для этого устройства (подтвердить `DmAck`).
+        #[prost(message, tag = "16")]
+        DmIncoming(DmItem),
+        /// Все устройства собеседника получили сообщение.
+        #[prost(message, tag = "17")]
+        DmDelivered(DmRef),
+        /// Отправитель удалил сообщение у всех.
+        #[prost(message, tag = "18")]
+        DmDeleted(DmRef),
+        /// У устройства мало KeyPackage — выложить ещё.
+        #[prost(message, tag = "19")]
+        KeyPackagesLow(KeyPackageCount),
     }
 }
 
@@ -998,6 +1194,14 @@ mod tests {
             C::ListSocial(Empty {}),
             C::SetStatus(SetStatus::default()),
             C::SetDmPrivacy(SetDmPrivacy::default()),
+            C::UploadKeyPackages(UploadKeyPackages::default()),
+            C::ClaimKeyPackages(ClaimKeyPackages::default()),
+            C::DmSend(DmSend::default()),
+            C::DmFetch(DmFetch::default()),
+            C::DmAck(DmAck::default()),
+            C::ArchivePut(ArchiveEntries::default()),
+            C::ArchiveFetch(ArchiveFetch::default()),
+            C::DmDelete(DmDelete::default()),
         ];
         for b in clients {
             let m = ClientMsg::new(1, b);
@@ -1022,6 +1226,11 @@ mod tests {
             S::RoomMessages(RoomMessages::default()),
             S::Users(Users::default()),
             S::SocialList(SocialList::default()),
+            S::KeyPackageCount(KeyPackageCount::default()),
+            S::KeyPackages(KeyPackages::default()),
+            S::DmSent(DmSent::default()),
+            S::DmBatch(DmBatch::default()),
+            S::ArchiveEntries(ArchiveEntries::default()),
             S::Event(Event {
                 kind: Some(event::Kind::RoomsChanged(Empty {})),
             }),
@@ -1042,6 +1251,10 @@ mod tests {
             event::Kind::ModerationNotice(ModerationNotice::default()),
             event::Kind::SocialChanged(Empty {}),
             event::Kind::Presence(UserInfo::default()),
+            event::Kind::DmIncoming(DmItem::default()),
+            event::Kind::DmDelivered(DmRef::default()),
+            event::Kind::DmDeleted(DmRef::default()),
+            event::Kind::KeyPackagesLow(KeyPackageCount::default()),
         ];
         for k in kinds {
             let m = ServerMsg::event(k);

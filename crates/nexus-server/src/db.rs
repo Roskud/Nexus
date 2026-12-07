@@ -198,6 +198,54 @@ pub const MIGRATIONS: &[&str] = &[
     ALTER TABLE accounts ADD COLUMN status_text TEXT NOT NULL DEFAULT '';       -- свой статус (Custom)
     ALTER TABLE accounts ADD COLUMN dm_friends_only INTEGER NOT NULL DEFAULT 0; -- ЛС: 0 — от всех, 1 — только от друзей
     "#,
+    // v7: личные сообщения (этап 7b) — KeyPackage, очередь доставки MLS, архив AAK.
+    r#"
+    CREATE TABLE key_packages (
+        id          INTEGER PRIMARY KEY,
+        device_id   INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+        data        BLOB NOT NULL,
+        last_resort INTEGER NOT NULL DEFAULT 0,  -- не расходуется (выдаётся, когда обычные кончились)
+        created_at  INTEGER NOT NULL
+    );
+    CREATE INDEX key_packages_by_device ON key_packages(device_id, last_resort);
+    -- Пара собеседников: эпоха их MLS-группы (Commit принимается только для текущей эпохи).
+    CREATE TABLE dm_pairs (
+        a           INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,  -- a < b
+        b           INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        epoch       INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (a, b)
+    );
+    -- Транспортные сообщения MLS (шифртекст). `data` стирается, когда все получатели забрали.
+    CREATE TABLE dm_messages (
+        id           INTEGER PRIMARY KEY,
+        a            INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        b            INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        from_account INTEGER NOT NULL,
+        from_device  INTEGER NOT NULL,
+        kind         INTEGER NOT NULL,           -- 1 app, 2 commit, 3 welcome
+        epoch        INTEGER NOT NULL,
+        data         BLOB,
+        created_at   INTEGER NOT NULL,
+        delivered_at INTEGER                     -- все устройства собеседника забрали
+    );
+    CREATE INDEX dm_messages_pair ON dm_messages(a, b, id);
+    CREATE TABLE dm_queue (
+        message_id  INTEGER NOT NULL REFERENCES dm_messages(id) ON DELETE CASCADE,
+        device_id   INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+        PRIMARY KEY (device_id, message_id)
+    );
+    CREATE INDEX dm_queue_by_message ON dm_queue(message_id);
+    -- Архив: копия сообщения, зашифрованная ключом AAK владельца архива (бессрочно).
+    CREATE TABLE dm_archive (
+        account_id  INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        message_id  INTEGER NOT NULL,
+        peer        INTEGER NOT NULL,
+        data        BLOB NOT NULL,
+        created_at  INTEGER NOT NULL,
+        PRIMARY KEY (account_id, message_id)
+    );
+    CREATE INDEX dm_archive_by_peer ON dm_archive(account_id, peer, message_id);
+    "#,
 ];
 
 fn configure(conn: &Connection) -> rusqlite::Result<()> {

@@ -72,6 +72,11 @@ async fn start(limits: GatewayLimits) -> Server {
         eph,
         Arc::new(SystemClock),
     )));
+    gw.attach_dm(Arc::new(nexus_server::dm::Dm::new(
+        auth.db().clone(),
+        Arc::new(SystemClock),
+        500 * 1024 * 1024,
+    )));
     tokio::spawn(gw.clone().serve(listener, acceptor));
     Server {
         gw,
@@ -1480,4 +1485,204 @@ async fn friends_and_presence_over_network() {
         ),
         "not_allowed"
     );
+}
+
+/// Транспорт ЛС по сети (содержимое — непрозрачные байты, шифрование — 7c): KeyPackage,
+/// Commit по эпохам, Welcome, доставка онлайн и после переподключения, «доставлено»,
+/// архив, удаление у всех, приватность «только от друзей».
+#[tokio::test]
+async fn direct_messages_transport_over_network() {
+    use nexus_proto::{
+        ArchiveEntries, ArchiveEntry, ArchiveFetch, ClaimKeyPackages, DmAck, DmDelete, DmFetch,
+        DmSend, SetDmPrivacy, UploadKeyPackages, event::Kind as Ev,
+    };
+    let s = start(GatewayLimits::default()).await;
+    let (ka, kb) = (key(), key());
+    let ta = register(&s, "lera", 81, &ka).await;
+    let tb = register(&s, "maks", 82, &kb).await;
+    let (mut a, ra) = resume(&s, &ta, &ka).await;
+    let (mut b, rb) = resume(&s, &tb, &kb).await;
+    let (S::Authenticated(ida), S::Authenticated(idb)) = (ra, rb) else {
+        panic!()
+    };
+    let wait = async |c: &mut nexus_client_core::net::Connection, pred: &dyn Fn(&Ev) -> bool| loop {
+        let e = tokio::time::timeout(Duration::from_secs(5), c.next_event())
+            .await
+            .expect("event")
+            .unwrap();
+        if pred(&e) {
+            break e;
+        }
+    };
+    let S::KeyPackageCount(n) = b
+        .request(C::UploadKeyPackages(UploadKeyPackages {
+            packages: vec![vec![1, 1], vec![2, 2]],
+            last_resort: vec![9, 9],
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(n.count, 2);
+    let S::KeyPackages(kp) = a
+        .request(C::ClaimKeyPackages(ClaimKeyPackages {
+            account_ids: vec![idb.account_id],
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        (kp.items[0].device_id, kp.items[0].data.clone()),
+        (idb.device_id, vec![1, 1])
+    );
+    wait(
+        &mut b,
+        &|e| matches!(e, Ev::KeyPackagesLow(k) if k.count == 1),
+    )
+    .await;
+
+    let send = |kind: i32, epoch: u64, data: &[u8], to: Vec<i64>| {
+        C::DmSend(DmSend {
+            peer_account: idb.account_id,
+            kind,
+            epoch,
+            data: data.to_vec(),
+            to_devices: to,
+        })
+    };
+    assert!(matches!(
+        a.request(send(2, 0, b"commit", vec![])).await.unwrap(),
+        S::DmSent(_)
+    ));
+    assert_eq!(
+        err_code(&a.request(send(2, 0, b"again", vec![])).await.unwrap()),
+        "dm_stale_epoch"
+    );
+    assert!(matches!(
+        a.request(send(3, 1, b"welcome", vec![idb.device_id]))
+            .await
+            .unwrap(),
+        S::DmSent(_)
+    ));
+    let S::DmSent(m1) = a.request(send(1, 1, b"privet", vec![])).await.unwrap() else {
+        panic!()
+    };
+    let mut got = Vec::new();
+    while got.len() < 3 {
+        if let Ev::DmIncoming(i) = wait(&mut b, &|e| matches!(e, Ev::DmIncoming(_))).await {
+            assert_eq!(i.peer_account, ida.account_id);
+            got.push(i);
+        }
+    }
+    assert_eq!(
+        got.iter().map(|i| i.kind).collect::<Vec<_>>(),
+        vec![2, 3, 1]
+    );
+    assert!(matches!(
+        b.request(C::DmAck(DmAck {
+            ids: got.iter().map(|i| i.id).collect()
+        }))
+        .await
+        .unwrap(),
+        S::Ok(_)
+    ));
+    let Ev::DmDelivered(d) = wait(&mut a, &|e| matches!(e, Ev::DmDelivered(_))).await else {
+        panic!()
+    };
+    assert_eq!(
+        (d.message_id, d.peer_account),
+        (m1.message_id, idb.account_id)
+    );
+
+    // Офлайн: сообщение ждёт в очереди и приходит после переподключения.
+    drop(b);
+    let S::DmSent(m2) = a.request(send(1, 1, b"ty gde", vec![])).await.unwrap() else {
+        panic!()
+    };
+    let (mut b, _) = resume(&s, &tb, &kb).await;
+    let S::DmBatch(batch) = b
+        .request(C::DmFetch(DmFetch {
+            after_id: 0,
+            limit: 50,
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(batch.items.len(), 1);
+    assert_eq!(
+        (batch.items[0].id, batch.items[0].data.as_slice()),
+        (m2.message_id, &b"ty gde"[..])
+    );
+
+    // Архив и удаление у всех.
+    for (c, peer) in [(&mut a, idb.account_id), (&mut b, ida.account_id)] {
+        let r = c
+            .request(C::ArchivePut(ArchiveEntries {
+                items: vec![ArchiveEntry {
+                    message_id: m2.message_id,
+                    peer_account: peer,
+                    data: b"aak-copy".to_vec(),
+                    created_at: 0,
+                }],
+            }))
+            .await
+            .unwrap();
+        assert!(matches!(r, S::Ok(_)), "{r:?}");
+    }
+    let fetch = C::ArchiveFetch(ArchiveFetch {
+        peer_account: ida.account_id,
+        before_id: 0,
+        limit: 10,
+    });
+    let S::ArchiveEntries(e) = b.request(fetch.clone()).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(e.items.len(), 1);
+    let del = |id, all| {
+        C::DmDelete(DmDelete {
+            message_id: id,
+            for_all: all,
+        })
+    };
+    assert_eq!(
+        err_code(&b.request(del(m2.message_id, true)).await.unwrap()),
+        "dm_not_allowed"
+    );
+    assert!(matches!(
+        a.request(del(m2.message_id, true)).await.unwrap(),
+        S::Ok(_)
+    ));
+    wait(
+        &mut b,
+        &|e| matches!(e, Ev::DmDeleted(d) if d.message_id == m2.message_id),
+    )
+    .await;
+    let S::ArchiveEntries(e) = b.request(fetch).await.unwrap() else {
+        panic!()
+    };
+    assert!(e.items.is_empty());
+
+    // «Только от друзей»: не друг больше не пишет и не получает ключи.
+    assert!(matches!(
+        b.request(C::SetDmPrivacy(SetDmPrivacy { friends_only: true }))
+            .await
+            .unwrap(),
+        S::Ok(_)
+    ));
+    assert_eq!(
+        err_code(&a.request(send(1, 1, b"eshe", vec![])).await.unwrap()),
+        "dm_not_allowed"
+    );
+    let r = a
+        .request(C::ClaimKeyPackages(ClaimKeyPackages {
+            account_ids: vec![idb.account_id],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(err_code(&r), "dm_not_allowed");
 }

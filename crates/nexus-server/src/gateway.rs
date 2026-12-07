@@ -23,6 +23,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::auth::{AuthError, AuthService, Authed, Clock, DeviceInfo, KeyAlg};
 use crate::chat::{ChatError, RoomChat};
+use crate::dm::{Dm, DmError};
 use crate::hub::Hub;
 use crate::mls_ds::{Ds, DsError};
 use crate::moderation::{Action, ModError, Moderation};
@@ -85,6 +86,7 @@ pub struct Gateway {
     chat: std::sync::OnceLock<Arc<RoomChat>>,
     moderation: Arc<Moderation>,
     social: Arc<Social>,
+    dm: std::sync::OnceLock<Arc<Dm>>,
     /// Последняя проверка истёкших mute (unix-время).
     mute_check: Mutex<i64>,
 }
@@ -158,6 +160,7 @@ impl Gateway {
             chat: std::sync::OnceLock::new(),
             moderation: Arc::new(Moderation::new(auth.db().clone(), clock.clone())),
             social: Arc::new(Social::new(auth.db().clone(), clock.clone())),
+            dm: std::sync::OnceLock::new(),
             mute_check: Mutex::new(clock.now()),
             started: std::time::Instant::now(),
             auth,
@@ -444,6 +447,15 @@ impl Gateway {
         }
     }
 
+    /// Подключить службу ЛС (квота архива — из настроек хранилища).
+    pub fn attach_dm(&self, dm: Arc<Dm>) {
+        let _ = self.dm.set(dm);
+    }
+
+    pub fn dm(&self) -> Option<&Arc<Dm>> {
+        self.dm.get()
+    }
+
     pub fn social(&self) -> &Arc<Social> {
         &self.social
     }
@@ -640,6 +652,22 @@ impl Gateway {
             };
             return self.handle_social(id, a, body).await;
         }
+        if matches!(
+            body,
+            C::UploadKeyPackages(_)
+                | C::ClaimKeyPackages(_)
+                | C::DmSend(_)
+                | C::DmFetch(_)
+                | C::DmAck(_)
+                | C::ArchivePut(_)
+                | C::ArchiveFetch(_)
+                | C::DmDelete(_)
+        ) {
+            let Some(a) = st.authed else {
+                return unauth(id);
+            };
+            return self.handle_dm(id, a, body).await;
+        }
         let r: Result<S, AuthError> = match body {
             C::Hello(h) => {
                 if h.protocol_version != PROTOCOL_VERSION {
@@ -679,7 +707,15 @@ impl Gateway {
             | C::FriendAction(_)
             | C::ListSocial(_)
             | C::SetStatus(_)
-            | C::SetDmPrivacy(_) => unreachable!("room messages are handled by handle_room"),
+            | C::SetDmPrivacy(_)
+            | C::UploadKeyPackages(_)
+            | C::ClaimKeyPackages(_)
+            | C::DmSend(_)
+            | C::DmFetch(_)
+            | C::DmAck(_)
+            | C::ArchivePut(_)
+            | C::ArchiveFetch(_)
+            | C::DmDelete(_) => unreachable!("room messages are handled by handle_room"),
             C::RegisterStart(r) => self
                 .auth
                 .start_registration(&r.username, &r.password, ip)
@@ -1487,6 +1523,211 @@ impl Gateway {
                     SocialError::BadStatus => "bad_status",
                     SocialError::Db(err) => {
                         tracing::error!("social db: {err}");
+                        "internal"
+                    }
+                };
+                ServerMsg::error(id, code, e.to_string(), 0)
+            }
+        }
+    }
+}
+
+fn dm_item(i: crate::dm::DmItem) -> nexus_proto::DmItem {
+    nexus_proto::DmItem {
+        id: i.id,
+        peer_account: i.peer,
+        from_account: i.from_account,
+        from_device: i.from_device,
+        kind: i.kind,
+        epoch: i.epoch,
+        data: i.data,
+        created_at: i.created_at,
+    }
+}
+
+impl Gateway {
+    fn to_account(&self, account: i64, ev: Ev) {
+        self.hub
+            .send_many(self.hub.devices_of(account), &ServerMsg::event(ev));
+    }
+
+    /// Личные сообщения: только с подтверждённого устройства (оно участвует в E2EE).
+    async fn handle_dm(&self, id: u64, a: Authed, body: C) -> ServerMsg {
+        let Some(dm) = self.dm().cloned() else {
+            return ServerMsg::error(id, "dm_unavailable", "личные сообщения не настроены", 5);
+        };
+        match self.auth.device_trusted(a).await {
+            Ok(true) => {}
+            Ok(false) => return error_reply(id, AuthError::NotTrusted),
+            Err(e) => return error_reply(id, e),
+        }
+        let me = a.account_id;
+        let r: Result<S, DmError> = async {
+            Ok(match body {
+                C::UploadKeyPackages(u) => {
+                    let lr = (!u.last_resort.is_empty()).then_some(u.last_resort);
+                    dm.upload_key_packages(a.device_id, u.packages, lr).await?;
+                    S::KeyPackageCount(nexus_proto::KeyPackageCount {
+                        count: dm.key_package_count(a.device_id).await? as u32,
+                    })
+                }
+                C::ClaimKeyPackages(c) => {
+                    let mut accs = c.account_ids;
+                    accs.sort_unstable();
+                    accs.dedup();
+                    accs.truncate(2);
+                    // Ключи чужих устройств — только тем, кому можно писать этому человеку.
+                    for &acc in &accs {
+                        if acc != me && !self.social.can_dm(me, acc).await.unwrap_or(false) {
+                            return Err(DmError::NotAllowed);
+                        }
+                    }
+                    let items = dm.claim_key_packages(a.device_id, accs).await?;
+                    for (_, d, _) in &items {
+                        if let Ok(n) = dm.key_package_count(*d).await
+                            && n < 10
+                        {
+                            self.hub.send(
+                                *d,
+                                ServerMsg::event(Ev::KeyPackagesLow(
+                                    nexus_proto::KeyPackageCount { count: n as u32 },
+                                )),
+                            );
+                        }
+                    }
+                    S::KeyPackages(nexus_proto::KeyPackages {
+                        items: items
+                            .into_iter()
+                            .map(
+                                |(account_id, device_id, data)| nexus_proto::KeyPackageItem {
+                                    account_id,
+                                    device_id,
+                                    data,
+                                },
+                            )
+                            .collect(),
+                    })
+                }
+                C::DmSend(m) => {
+                    let kind = crate::dm::Kind::from_i32(m.kind).ok_or(DmError::BadSize)?;
+                    if !self
+                        .social
+                        .can_dm(me, m.peer_account)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        return Err(DmError::NotAllowed);
+                    }
+                    let sent = dm
+                        .send(
+                            me,
+                            a.device_id,
+                            m.peer_account,
+                            kind,
+                            m.epoch,
+                            m.data,
+                            m.to_devices,
+                        )
+                        .await?;
+                    let reply = S::DmSent(nexus_proto::DmSent {
+                        message_id: sent.item.id,
+                        created_at: sent.item.created_at,
+                    });
+                    // Получателю собеседник — другая сторона; своим другим устройствам — peer.
+                    let mine = self.hub.devices_of(me);
+                    for d in sent.recipients {
+                        let mut item = dm_item(sent.item.clone());
+                        item.peer_account = if mine.contains(&d) {
+                            m.peer_account
+                        } else {
+                            me
+                        };
+                        self.hub.send(d, ServerMsg::event(Ev::DmIncoming(item)));
+                    }
+                    reply
+                }
+                C::DmFetch(f) => S::DmBatch(nexus_proto::DmBatch {
+                    items: dm
+                        .fetch(a.device_id, f.after_id, f.limit)
+                        .await?
+                        .into_iter()
+                        .map(dm_item)
+                        .collect(),
+                }),
+                C::DmAck(k) => {
+                    let mut ids = k.ids;
+                    ids.truncate(500);
+                    for (message_id, from, to) in dm.ack(a.device_id, ids).await? {
+                        self.to_account(
+                            from,
+                            Ev::DmDelivered(nexus_proto::DmRef {
+                                message_id,
+                                peer_account: to,
+                            }),
+                        );
+                    }
+                    S::Ok(Empty {})
+                }
+                C::ArchivePut(p) => {
+                    let mut items = p.items;
+                    items.truncate(500);
+                    dm.archive_put(
+                        me,
+                        items
+                            .into_iter()
+                            .map(|e| (e.message_id, e.peer_account, e.data))
+                            .collect(),
+                    )
+                    .await?;
+                    S::Ok(Empty {})
+                }
+                C::ArchiveFetch(f) => S::ArchiveEntries(nexus_proto::ArchiveEntries {
+                    items: dm
+                        .archive_fetch(me, f.peer_account, f.before_id, f.limit)
+                        .await?
+                        .into_iter()
+                        .map(|i| nexus_proto::ArchiveEntry {
+                            message_id: i.message_id,
+                            peer_account: i.peer,
+                            data: i.data,
+                            created_at: i.created_at,
+                        })
+                        .collect(),
+                }),
+                C::DmDelete(d) => {
+                    if d.for_all {
+                        let peer = dm.delete_for_all(me, d.message_id).await?;
+                        for (acc, other) in [(me, peer), (peer, me)] {
+                            self.to_account(
+                                acc,
+                                Ev::DmDeleted(nexus_proto::DmRef {
+                                    message_id: d.message_id,
+                                    peer_account: other,
+                                }),
+                            );
+                        }
+                    } else {
+                        dm.delete_for_me(me, d.message_id).await?;
+                    }
+                    S::Ok(Empty {})
+                }
+                _ => unreachable!("not a dm message"),
+            })
+        }
+        .await;
+        match r {
+            Ok(b) => ServerMsg::new(id, b),
+            Err(e) => {
+                let code = match &e {
+                    DmError::NotAllowed => "dm_not_allowed",
+                    DmError::NotFound => "not_found",
+                    DmError::StaleEpoch => "dm_stale_epoch",
+                    DmError::BadSize => "dm_bad_size",
+                    DmError::BadRecipients => "dm_bad_recipients",
+                    DmError::TooManyKeyPackages => "too_many_key_packages",
+                    DmError::QuotaExceeded => "quota_exceeded",
+                    DmError::Db(err) => {
+                        tracing::error!("dm db: {err}");
                         "internal"
                     }
                 };
