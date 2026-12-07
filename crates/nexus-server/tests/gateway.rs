@@ -72,6 +72,19 @@ async fn start(limits: GatewayLimits) -> Server {
         eph,
         Arc::new(SystemClock),
     )));
+    gw.attach_blobs(Arc::new(
+        nexus_server::blobs::Blobs::new(
+            auth.db().clone(),
+            &dir.path().join("blobs"),
+            Arc::new(SystemClock),
+            nexus_server::blobs::BlobLimits {
+                max_file: 1024 * 1024,
+                user_quota: 3 * 1024 * 1024,
+                total: 10 * 1024 * 1024,
+            },
+        )
+        .unwrap(),
+    ));
     gw.attach_dm(Arc::new(nexus_server::dm::Dm::new(
         auth.db().clone(),
         Arc::new(SystemClock),
@@ -1806,4 +1819,95 @@ async fn encrypted_direct_messages_end_to_end() {
         b"Privet, Nina"
     );
     let _ = sent;
+}
+
+/// Вложение по сети: зашифрованный файл загружается частями, скачивается другим пользователем
+/// по номеру и расшифровывается ключом из (E2EE-)сообщения; квота на файл.
+#[tokio::test]
+async fn attachment_upload_and_download() {
+    use nexus_crypto::archive::{AttachmentKey, decrypt_attachment, encrypt_attachment};
+    use nexus_proto::{BlobBegin, BlobChunk, BlobGet, BlobRef};
+    let s = start(GatewayLimits::default()).await;
+    let (ka, kb) = (key(), key());
+    let ta = register(&s, "foto", 111, &ka).await;
+    let tb = register(&s, "zritel", 112, &kb).await;
+    let (mut a, _) = resume(&s, &ta, &ka).await;
+    let (mut b, _) = resume(&s, &tb, &kb).await;
+    let picture: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 256) as u8).collect();
+    let k = AttachmentKey::generate();
+    let ct = encrypt_attachment(&k, &picture);
+
+    let S::BlobStarted(st) = a
+        .request(C::BlobBegin(BlobBegin {
+            size: ct.len() as u64,
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let mut off = 0u64;
+    for c in ct.chunks(st.chunk_size as usize) {
+        let S::BlobProgress(p) = a
+            .request(C::BlobChunk(BlobChunk {
+                blob_id: st.blob_id.clone(),
+                offset: off,
+                data: c.to_vec(),
+            }))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        off = p.received;
+    }
+    assert!(matches!(
+        a.request(C::BlobFinish(BlobRef {
+            blob_id: st.blob_id.clone()
+        }))
+        .await
+        .unwrap(),
+        S::Ok(_)
+    ));
+    // Получатель скачивает по номеру и расшифровывает.
+    let mut got = Vec::new();
+    loop {
+        let S::BlobData(d) = b
+            .request(C::BlobGet(BlobGet {
+                blob_id: st.blob_id.clone(),
+                offset: got.len() as u64,
+                length: st.chunk_size,
+            }))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        got.extend(d.data);
+        if got.len() as u64 >= d.total_size {
+            break;
+        }
+    }
+    assert_eq!(decrypt_attachment(&k, &got).unwrap(), picture);
+    // Чужое не удалить; слишком большой файл не принять.
+    assert_eq!(
+        err_code(
+            &b.request(C::BlobDelete(BlobRef {
+                blob_id: st.blob_id.clone()
+            }))
+            .await
+            .unwrap()
+        ),
+        "not_found"
+    );
+    assert_eq!(
+        err_code(
+            &a.request(C::BlobBegin(BlobBegin {
+                size: 5 * 1024 * 1024
+            }))
+            .await
+            .unwrap()
+        ),
+        "blob_too_large"
+    );
 }

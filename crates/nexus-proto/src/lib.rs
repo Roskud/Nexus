@@ -26,7 +26,7 @@ pub struct ClientMsg {
     pub request_id: u64,
     #[prost(
         oneof = "client_msg::Body",
-        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57"
+        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62"
     )]
     pub body: Option<client_msg::Body>,
 }
@@ -156,6 +156,21 @@ pub mod client_msg {
         /// Удалить сообщение: у всех (только отправитель) или у себя. Ответ — `Ok`.
         #[prost(message, tag = "57")]
         DmDelete(DmDelete),
+        /// Вложения: начать загрузку зашифрованного файла. Ответ — `BlobStarted`.
+        #[prost(message, tag = "58")]
+        BlobBegin(BlobBegin),
+        /// Следующая часть (по порядку, до `chunk_size`). Ответ — `BlobProgress`.
+        #[prost(message, tag = "59")]
+        BlobChunk(BlobChunk),
+        /// Завершить загрузку. Ответ — `Ok`.
+        #[prost(message, tag = "60")]
+        BlobFinish(BlobRef),
+        /// Часть готового вложения. Ответ — `BlobData`.
+        #[prost(message, tag = "61")]
+        BlobGet(BlobGet),
+        /// Удалить своё вложение. Ответ — `Ok`.
+        #[prost(message, tag = "62")]
+        BlobDelete(BlobRef),
     }
 }
 
@@ -165,7 +180,7 @@ pub struct ServerMsg {
     pub request_id: u64,
     #[prost(
         oneof = "server_msg::Body",
-        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33"
+        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36"
     )]
     pub body: Option<server_msg::Body>,
 }
@@ -225,6 +240,12 @@ pub mod server_msg {
         DmBatch(DmBatch),
         #[prost(message, tag = "33")]
         ArchiveEntries(ArchiveEntries),
+        #[prost(message, tag = "34")]
+        BlobStarted(BlobStarted),
+        #[prost(message, tag = "35")]
+        BlobProgress(BlobProgress),
+        #[prost(message, tag = "36")]
+        BlobData(BlobData),
     }
 }
 
@@ -728,6 +749,61 @@ pub struct DmRef {
     pub peer_account: i64,
 }
 
+#[derive(Clone, PartialEq, Message)]
+pub struct BlobBegin {
+    /// Размер шифртекста, байт.
+    #[prost(uint64, tag = "1")]
+    pub size: u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct BlobStarted {
+    #[prost(string, tag = "1")]
+    pub blob_id: String,
+    #[prost(uint32, tag = "2")]
+    pub chunk_size: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct BlobChunk {
+    #[prost(string, tag = "1")]
+    pub blob_id: String,
+    #[prost(uint64, tag = "2")]
+    pub offset: u64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct BlobProgress {
+    #[prost(uint64, tag = "1")]
+    pub received: u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct BlobRef {
+    #[prost(string, tag = "1")]
+    pub blob_id: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct BlobGet {
+    #[prost(string, tag = "1")]
+    pub blob_id: String,
+    #[prost(uint64, tag = "2")]
+    pub offset: u64,
+    #[prost(uint32, tag = "3")]
+    pub length: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct BlobData {
+    #[prost(bytes = "vec", tag = "1")]
+    pub data: Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub total_size: u64,
+}
+
 /// Действия модерации.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
 #[repr(i32)]
@@ -1202,6 +1278,11 @@ mod tests {
             C::ArchivePut(ArchiveEntries::default()),
             C::ArchiveFetch(ArchiveFetch::default()),
             C::DmDelete(DmDelete::default()),
+            C::BlobBegin(BlobBegin::default()),
+            C::BlobChunk(BlobChunk::default()),
+            C::BlobFinish(BlobRef::default()),
+            C::BlobGet(BlobGet::default()),
+            C::BlobDelete(BlobRef::default()),
         ];
         for b in clients {
             let m = ClientMsg::new(1, b);
@@ -1231,6 +1312,9 @@ mod tests {
             S::DmSent(DmSent::default()),
             S::DmBatch(DmBatch::default()),
             S::ArchiveEntries(ArchiveEntries::default()),
+            S::BlobStarted(BlobStarted::default()),
+            S::BlobProgress(BlobProgress::default()),
+            S::BlobData(BlobData::default()),
             S::Event(Event {
                 kind: Some(event::Kind::RoomsChanged(Empty {})),
             }),

@@ -121,6 +121,21 @@ async fn run(cfg: Config) {
         cfg.storage.user_quota_mb as i64 * 1024 * 1024,
     ));
     gw.attach_dm(dm.clone());
+    let blobs = Arc::new(
+        nexus_server::blobs::Blobs::new(
+            auth.db().clone(),
+            &cfg.storage.blobs_dir,
+            clock_for_chat.clone(),
+            nexus_server::blobs::BlobLimits::from_config(&cfg.storage),
+        )
+        .unwrap_or_else(|e| {
+            fatal(
+                1,
+                &format!("blobs dir {}: {e}", cfg.storage.blobs_dir.display()),
+            )
+        }),
+    );
+    gw.attach_blobs(blobs.clone());
     // SFU: отдельный поток медиа на UDP-порту (00-architecture §3.1).
     let (sfu_tx, sfu_rx) = tokio::sync::mpsc::channel(4096);
     let media_public =
@@ -202,6 +217,7 @@ async fn run(cfg: Config) {
         let rooms = rooms.clone();
         let chat = chat.clone();
         let dm = dm.clone();
+        let blobs = blobs.clone();
         tokio::spawn(async move {
             let mut t = tokio::time::interval(Duration::from_secs(3600));
             loop {
@@ -213,6 +229,13 @@ async fn run(cfg: Config) {
                     Ok(n) if n > 0 => tracing::info!("removed {n} inactive temporary rooms"),
                     Ok(_) => {}
                     Err(e) => tracing::warn!("room cleanup: {e}"),
+                }
+                match blobs.cleanup().await {
+                    Ok(n) if n > 0 => {
+                        tracing::info!("removed {n} abandoned or orphaned attachment files")
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("blob cleanup: {e}"),
                 }
                 match dm.cleanup().await {
                     Ok(n) if n > 0 => {

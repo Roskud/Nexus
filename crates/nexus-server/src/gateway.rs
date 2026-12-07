@@ -22,6 +22,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::auth::{AuthError, AuthService, Authed, Clock, DeviceInfo, KeyAlg};
+use crate::blobs::{BlobError, Blobs};
 use crate::chat::{ChatError, RoomChat};
 use crate::dm::{Dm, DmError};
 use crate::hub::Hub;
@@ -87,6 +88,7 @@ pub struct Gateway {
     moderation: Arc<Moderation>,
     social: Arc<Social>,
     dm: std::sync::OnceLock<Arc<Dm>>,
+    blobs: std::sync::OnceLock<Arc<Blobs>>,
     /// Последняя проверка истёкших mute (unix-время).
     mute_check: Mutex<i64>,
 }
@@ -122,12 +124,12 @@ struct Bucket {
 }
 
 impl Bucket {
-    fn take(&mut self, rate: f64, burst: f64) -> bool {
+    fn take(&mut self, rate: f64, burst: f64, cost: f64) -> bool {
         let now = Instant::now();
         self.tokens = (self.tokens + now.duration_since(self.last).as_secs_f64() * rate).min(burst);
         self.last = now;
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
+        if self.tokens >= cost {
+            self.tokens -= cost;
             true
         } else {
             false
@@ -161,6 +163,7 @@ impl Gateway {
             moderation: Arc::new(Moderation::new(auth.db().clone(), clock.clone())),
             social: Arc::new(Social::new(auth.db().clone(), clock.clone())),
             dm: std::sync::OnceLock::new(),
+            blobs: std::sync::OnceLock::new(),
             mute_check: Mutex::new(clock.now()),
             started: std::time::Instant::now(),
             auth,
@@ -452,6 +455,10 @@ impl Gateway {
         let _ = self.dm.set(dm);
     }
 
+    pub fn attach_blobs(&self, b: Arc<Blobs>) {
+        let _ = self.blobs.set(b);
+    }
+
     pub fn dm(&self) -> Option<&Arc<Dm>> {
         self.dm.get()
     }
@@ -573,7 +580,16 @@ impl Gateway {
                     return Err("text frames are not allowed".into());
                 }
             };
-            if !bucket.take(self.limits.msgs_per_sec, self.limits.msgs_burst) {
+            let decoded = ClientMsg::decode(data.as_ref());
+            // Части файлов дешевле обычных запросов: ~5 МБ/с на соединение при лимите 20 сообщений/с.
+            let cost = match &decoded {
+                Ok(ClientMsg {
+                    body: Some(C::BlobChunk(_) | C::BlobGet(_)),
+                    ..
+                }) => 0.2,
+                _ => 1.0,
+            };
+            if !bucket.take(self.limits.msgs_per_sec, self.limits.msgs_burst, cost) {
                 violations += 1;
                 let _ = tx
                     .send(bin(ServerMsg::error(
@@ -588,7 +604,7 @@ impl Gateway {
                 }
                 continue;
             }
-            let reply = match ClientMsg::decode(data.as_ref()) {
+            let reply = match decoded {
                 Ok(m) => self.handle(m, st, peer.ip()).await,
                 Err(_) => {
                     st.close = true;
@@ -662,6 +678,11 @@ impl Gateway {
                 | C::ArchivePut(_)
                 | C::ArchiveFetch(_)
                 | C::DmDelete(_)
+                | C::BlobBegin(_)
+                | C::BlobChunk(_)
+                | C::BlobFinish(_)
+                | C::BlobGet(_)
+                | C::BlobDelete(_)
         ) {
             let Some(a) = st.authed else {
                 return unauth(id);
@@ -715,7 +736,12 @@ impl Gateway {
             | C::DmAck(_)
             | C::ArchivePut(_)
             | C::ArchiveFetch(_)
-            | C::DmDelete(_) => unreachable!("room messages are handled by handle_room"),
+            | C::DmDelete(_)
+            | C::BlobBegin(_)
+            | C::BlobChunk(_)
+            | C::BlobFinish(_)
+            | C::BlobGet(_)
+            | C::BlobDelete(_) => unreachable!("room messages are handled by handle_room"),
             C::RegisterStart(r) => self
                 .auth
                 .start_registration(&r.username, &r.password, ip)
@@ -1553,6 +1579,12 @@ impl Gateway {
 
     /// Личные сообщения: только с подтверждённого устройства (оно участвует в E2EE).
     async fn handle_dm(&self, id: u64, a: Authed, body: C) -> ServerMsg {
+        if matches!(
+            body,
+            C::BlobBegin(_) | C::BlobChunk(_) | C::BlobFinish(_) | C::BlobGet(_) | C::BlobDelete(_)
+        ) {
+            return self.handle_blob(id, a, body).await;
+        }
         let Some(dm) = self.dm().cloned() else {
             return ServerMsg::error(id, "dm_unavailable", "личные сообщения не настроены", 5);
         };
@@ -1728,6 +1760,70 @@ impl Gateway {
                     DmError::QuotaExceeded => "quota_exceeded",
                     DmError::Db(err) => {
                         tracing::error!("dm db: {err}");
+                        "internal"
+                    }
+                };
+                ServerMsg::error(id, code, e.to_string(), 0)
+            }
+        }
+    }
+}
+
+impl Gateway {
+    async fn handle_blob(&self, id: u64, a: Authed, body: C) -> ServerMsg {
+        let Some(bl) = self.blobs.get().cloned() else {
+            return ServerMsg::error(id, "blobs_unavailable", "вложения не настроены", 5);
+        };
+        match self.auth.device_trusted(a).await {
+            Ok(true) => {}
+            Ok(false) => return error_reply(id, AuthError::NotTrusted),
+            Err(e) => return error_reply(id, e),
+        }
+        let me = a.account_id;
+        let r: Result<S, BlobError> = async {
+            Ok(match body {
+                C::BlobBegin(b) => S::BlobStarted(nexus_proto::BlobStarted {
+                    blob_id: bl.begin(me, b.size).await?,
+                    chunk_size: crate::blobs::CHUNK as u32,
+                }),
+                C::BlobChunk(c) => S::BlobProgress(nexus_proto::BlobProgress {
+                    received: bl.chunk(me, &c.blob_id, c.offset, &c.data)?,
+                }),
+                C::BlobFinish(f) => {
+                    bl.finish(me, &f.blob_id).await?;
+                    S::Ok(Empty {})
+                }
+                C::BlobGet(g) => {
+                    let total_size = bl.size(&g.blob_id).await?;
+                    S::BlobData(nexus_proto::BlobData {
+                        data: bl.read(&g.blob_id, g.offset, g.length).await?,
+                        total_size,
+                    })
+                }
+                C::BlobDelete(d) => {
+                    bl.delete(me, &d.blob_id).await?;
+                    S::Ok(Empty {})
+                }
+                _ => unreachable!("not a blob message"),
+            })
+        }
+        .await;
+        match r {
+            Ok(b) => ServerMsg::new(id, b),
+            Err(e) => {
+                let code = match &e {
+                    BlobError::TooLarge => "blob_too_large",
+                    BlobError::UserQuota => "quota_exceeded",
+                    BlobError::ServerFull => "server_storage_full",
+                    BlobError::NotFound => "not_found",
+                    BlobError::BadChunk => "blob_bad_chunk",
+                    BlobError::Incomplete => "blob_incomplete",
+                    BlobError::Io(err) => {
+                        tracing::error!("blob io: {err}");
+                        "internal"
+                    }
+                    BlobError::Db(err) => {
+                        tracing::error!("blob db: {err}");
                         "internal"
                     }
                 };

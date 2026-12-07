@@ -246,6 +246,17 @@ pub const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX dm_archive_by_peer ON dm_archive(account_id, peer, message_id);
     "#,
+    // v8: вложения (зашифрованные файлы) и квоты.
+    r#"
+    CREATE TABLE blobs (
+        id          TEXT PRIMARY KEY,           -- 128 случайных бит, hex
+        owner       INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        size        INTEGER NOT NULL,           -- шифртекст, байт (резервируется при начале загрузки)
+        complete    INTEGER NOT NULL DEFAULT 0,
+        created_at  INTEGER NOT NULL
+    );
+    CREATE INDEX blobs_by_owner ON blobs(owner);
+    "#,
 ];
 
 fn configure(conn: &Connection) -> rusqlite::Result<()> {
