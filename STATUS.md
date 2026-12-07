@@ -49,7 +49,7 @@ cargo run --release -p nexus-audio --example jbsim       # jitter buffer на м
 cargo run --release -p nexus-crypto --example room_churn # E2EE комнаты при смене участников
 ```
 - **Сервер для VPS собирается только в Debian 12** (иначе ошибка `GLIBC_2.38 not found`): CI-задача `server-debian12`. При публикации релиза архив `nexus-server-<тег>-debian12-x86_64.tar.gz` прикладывается автоматически.
-- **Установка на сервер:** `nexus-admin init` (ключи, pepper, проверка портов) → `systemctl enable --now nexus-server` (unit в `deploy/systemd/`). Пример конфига — `deploy/config/server.example.toml`.
+- **Установка на сервер:** служебный пользователь `useradd --system --user-group --home-dir /var/lib/nexus --shell /usr/sbin/nologin nexus` → `nexus-admin init` (ключи, pepper, проверка портов) → `systemctl enable --now nexus-server` (unit в `deploy/systemd/`) → `nexus-admin user role <ваш логин> owner`. Пример конфига — `deploy/config/server.example.toml`. Секреты — в `/etc/nexus/secrets/` (права 0640, `root:nexus`): `telegram-bot.token`, `github-backup.token`.
 - **Стенды:**
   - `bench/sfu` (замеры SFU, `./run.sh`), `bench/p2p` (NAT и переключение путей) — отдельные Cargo workspace.
   - Сборка mediasoup в окружении с ограниченной сетью требует обхода: зависимости из GitHub-релизов и `git clone` в `subprojects/` — см. [отчёт 2a](docs/stage2/01-sfu-benchmark.md).
